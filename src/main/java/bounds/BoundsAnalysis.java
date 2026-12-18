@@ -40,7 +40,7 @@ public final class BoundsAnalysis extends ProgramAnalysis<List<BoundsSolver.Resu
         if (inter) {
             var graph = new CallGraph(methods, entry, options.getBoolean("closed-world"));
             try {
-                report = new BoundsSolver(methods, selected, graph, k, limit).solve(null);
+                report = new BoundsSolver(methods, selected, graph, k, limit, options.getBoolean("fields")).solve(null);
             } catch (Budget exhausted) {
                 // No incomplete interprocedural fixpoint may be used as a safety proof.
                 System.err.println("bounds: " + exhausted.getMessage() + ", reanalyzing all methods independently");
@@ -58,7 +58,7 @@ public final class BoundsAnalysis extends ProgramAnalysis<List<BoundsSolver.Resu
         List<Detail> details = new ArrayList<>();
         for (var m : methods) {
             if (m.getIR().getStmts().stream().noneMatch(s -> Dimensions.access(s) != null)) continue;
-            var solver = new BoundsSolver(List.of(m), mode, null, 0, 1);
+            var solver = new BoundsSolver(List.of(m), mode, null, 0, 1, getOptions().getBoolean("fields"));
             Report local;
             try {
                 local = solver.solve(note);

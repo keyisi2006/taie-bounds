@@ -6,6 +6,7 @@ import pascal.taie.language.type.ArrayType;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 
 import static bounds.Dimensions.*;
 
@@ -18,6 +19,8 @@ final class Octagon {
     private final Dimensions space;
     private final int n;
     private final long[] d;
+    // Some normal path may have changed fields not named in this method.
+    private boolean opaqueWrites;
 
     record Range(long low, long high) {
         static final Range INT = new Range(Integer.MIN_VALUE, Integer.MAX_VALUE);
@@ -31,23 +34,27 @@ final class Octagon {
         }
     }
 
-    private Octagon(Dimensions space, long[] d) {
+    private Octagon(Dimensions space, int n, long[] d, boolean opaqueWrites) {
         this.space = space;
-        this.n = 2 * space.dims.size();
+        this.n = n;
         this.d = d;
+        this.opaqueWrites = opaqueWrites;
     }
 
-    static Octagon top(Dimensions space) {
-        int n = 2 * space.dims.size();
-        Octagon a = new Octagon(space, new long[n * n]);
+    private static Octagon empty(Dimensions space, int n) {
+        Octagon a = new Octagon(space, n, new long[n * n], false);
         Arrays.fill(a.d, INF);
         for (int i = 0; i < n; i++) a.d[i * n + i] = 0;
-        return a.close();
+        return a;
     }
 
-    Octagon copy() { return new Octagon(space, d.clone()); }
+    static Octagon top(Dimensions space) { return empty(space, 2 * space.dims.size()).close(); }
 
-    boolean same(Octagon other) { return other != null && Arrays.equals(d, other.d); }
+    Octagon copy() { return new Octagon(space, n, d.clone(), opaqueWrites); }
+
+    boolean same(Octagon other) {
+        return other != null && opaqueWrites == other.opaqueWrites && Arrays.equals(d, other.d);
+    }
 
     long bound(int i, int j) { return d[i * n + j]; }
 
@@ -173,6 +180,18 @@ final class Octagon {
         return out.close();
     }
 
+    /** Opaque effects propagate through wrappers even when they name no fields. */
+    Octagon havoc() {
+        if (!space.fields.enabled) return this;
+        Octagon out = copy();
+        out.opaqueWrites = true;
+        var fields = space.fields.cells.values();
+        for (int i = 0; i < n; i++) if (fields.contains(space.dim(i).var())) {
+            for (int j = 0; j < n; j++) if (i != j) out.d[i * n + j] = out.d[j * n + i] = INF;
+        }
+        return out.close();
+    }
+
     Octagon forget(Var x) { return assign(x, type(x)); }
 
     Octagon assign(Var x, Range r) { return assign(x, r, null, 0, 0); }
@@ -218,41 +237,85 @@ final class Octagon {
     private record Coordinate(int from, int to) {}
 
     Octagon importFacts(Octagon source, List<Binding> bindings) {
-        // Constants have no DBM coordinates. Specialize a shared exit to this call's
-        // literal arguments before using any of its return bounds.
-        for (Binding b : bindings) {
+        // Effects belong to the current invocation, so a new frame starts clean.
+        return project(source, bindings, List.of(), Set.of(), false);
+    }
+
+    Octagon resume(Octagon exit, List<Binding> inputs, List<Binding> outputs, Set<Var> writes) {
+        return project(exit, inputs, outputs, writes, exit.opaqueWrites);
+    }
+
+    /** Keep the old coordinates of updated locations until the exit relation has
+     * been intersected with the caller. In particular, tail' = tail + 1 can imply
+     * tail' <= length even if length was never passed to the increment method. */
+    private Octagon project(Octagon source, List<Binding> inputs, List<Binding> outputs,
+                            Set<Var> writes, boolean unknownEffects) {
+        // Specialize a shared exit to literal arguments, which have no coordinates.
+        for (Binding b : inputs) {
             Integer literal = constant(b.to);
             if (literal != null) {
                 source = source.restrictTo(b.from, new Range(literal, literal));
                 if (source == null) return null;
             }
         }
-        Octagon out = copy();
+        int[] post = new int[n];
+        int size = n;
+        for (int i = 0; i < n; i += 2) {
+            Var v = space.dim(i).var();
+            boolean changed = writes.contains(v) || unknownEffects && space.fields.cells.containsValue(v);
+            post[i] = changed ? size : i;
+            post[i ^ 1] = post[i] ^ 1;
+            if (changed) size += 2;
+        }
+        Octagon joint = size == n ? copy() : empty(space, size);
+        if (size != n) {
+            for (int i = 0; i < n; i++) System.arraycopy(d, i * n, joint.d, i * size, n);
+            for (int i = 0; i < n; i += 2) if (post[i] != i) {
+                Dim dim = space.dim(i);
+                joint.restrict(post[i], type(dim.var()).times(dim.factor()));
+            }
+        }
         List<Coordinate> coords = new ArrayList<>();
+        bind(source, inputs, null, joint, coords);
+        bind(source, outputs, post, joint, coords);
+        for (Coordinate a : coords) {
+            for (Coordinate b : coords)
+                joint.constrain(a.to, b.to, source.bound(a.from, b.from));
+        }
+        Octagon out = joint;
+        if (size != n) {
+            if (!joint.tighten()) return null;
+            out = copy();
+            for (int i = 0; i < n; i++) for (int j = 0; j < n; j++)
+                out.d[i * n + j] = joint.bound(post[i], post[j]);
+        }
+        out.opaqueWrites = opaqueWrites || unknownEffects;
+        return out.close();
+    }
+
+    private void bind(Octagon source, List<Binding> bindings, int[] post, Octagon joint,
+                      List<Coordinate> coords) {
         for (Binding b : bindings) {
             if (space.node(b.to) < 0) continue;
             Range range = source.range(b.from);
             for (int i = 0; i < n; i += 2) {
                 if (space.dim(i).var() != b.to) continue;
+                int to = post == null ? i : post[i];
                 int factor = space.coefficient(i);
-                out.restrict(i, range.times(factor));
+                joint.restrict(to, range.times(factor));
                 int from = source.space.node(b.from, factor);
                 if (from >= 0) {
-                    coords.add(new Coordinate(from, i));
-                    coords.add(new Coordinate(from ^ 1, i ^ 1));
+                    coords.add(new Coordinate(from, to));
+                    coords.add(new Coordinate(from ^ 1, to ^ 1));
                 }
             }
         }
-        for (Coordinate a : coords) {
-            for (Coordinate b : coords)
-                out.constrain(a.to, b.to, source.bound(a.from, b.from));
-        }
-        return out.close();
     }
 
     Octagon join(Octagon rhs) {
         if (rhs == null || this == rhs) return this;
-        Octagon result = null;
+        Octagon result = !opaqueWrites && rhs.opaqueWrites ? copy() : null;
+        if (result != null) result.opaqueWrites = true;
         for (int i = 0; i < d.length; i++) if (d[i] < rhs.d[i]) {
             if (result == null) result = copy();
             result.d[i] = rhs.d[i];
@@ -262,6 +325,7 @@ final class Octagon {
 
     Octagon widen(Octagon next) {
         Octagon raw = copy();
+        raw.opaqueWrites |= next.opaqueWrites;
         for (int i = 0; i < d.length; i++) if (d[i] < next.d[i]) raw.d[i] = INF;
         return raw;
     }

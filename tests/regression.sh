@@ -30,3 +30,13 @@ report entry-auto EntryCases 'entry:auto'
 report entry-all EntryCases 'entry:all'
 report entry-other EntryCases 'entry:EntryCases.other'
 java -ea -cp "build/examples:build/checks:$jar" InterRegression build/reports
+
+fields=$3
+report fields "$fields" 'k:3'
+report fields-off "$fields" 'fields:false'
+report fields-octagon "$fields" 'mode:octagon'
+report fields-intra "$fields" 'inter:false'
+report fields-all "$fields" 'entry:all'
+report fields-session "$fields" 'entry:FieldCases.session'
+report fields-merged "$fields" 'k:0'
+java -ea -cp "build/examples:build/checks:$jar" FieldRegression build/reports

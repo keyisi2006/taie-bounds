@@ -41,6 +41,17 @@ public class Regression {
         }
     }
 
+    static List<String[]> rows(Path dir, String name) throws Exception {
+        var lines = Files.readAllLines(dir.resolve(name + ".tsv"));
+        return lines.stream().skip(1).map(line -> line.split("\t")).toList();
+    }
+
+    static String method(String[] columns) {
+        String sig = columns[0];
+        int paren = sig.indexOf('(');
+        return sig.substring(sig.lastIndexOf(' ', paren) + 1, paren);
+    }
+
     static void verify(Path dir, String mode, int proved) throws Exception {
         List<String> rows = Files.readAllLines(dir.resolve(mode + ".tsv"));
         Map<String, String> design = new HashMap<>(), edges = new HashMap<>();

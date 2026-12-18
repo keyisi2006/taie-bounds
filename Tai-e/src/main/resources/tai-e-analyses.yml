@@ -175,6 +175,7 @@
   options:
     mode: full # interval, octagon, scales, no-stride, full
     inter: true
+    fields: true
     k: 3
     entry: auto
     max-contexts: 4096

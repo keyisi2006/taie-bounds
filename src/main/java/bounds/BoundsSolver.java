@@ -1,10 +1,13 @@
 package bounds;
 
+import pascal.taie.World;
 import pascal.taie.analysis.graph.cfg.CFG;
 import pascal.taie.analysis.graph.cfg.CFGBuilder;
 import pascal.taie.analysis.graph.cfg.CFGEdge;
 import pascal.taie.config.AnalysisConfig;
 import pascal.taie.ir.exp.ArrayAccess;
+import pascal.taie.ir.exp.InvokeInstanceExp;
+import pascal.taie.ir.exp.NewInstance;
 import pascal.taie.ir.stmt.*;
 import pascal.taie.language.classes.JMethod;
 
@@ -31,13 +34,12 @@ final class BoundsSolver {
         final boolean recursive;
         Octagon initial;
 
-        Body(JMethod method, Dimensions.Mode mode, CallGraph graph) {
-            var ir = method.getIR();
-            cfg = new CFGBuilder(AnalysisConfig.of(CFGBuilder.ID,
-                    "exception", null, "dump", false)).analyze(ir);
-            dims = new Dimensions(ir, cfg, mode, graph != null);
+        Body(CFG<Stmt> cfg, Fields fields, Dimensions.Mode mode, CallGraph graph) {
+            this.cfg = cfg;
+            var ir = cfg.getIR();
+            dims = new Dimensions(ir, cfg, mode, graph != null, fields);
             transfer = new Transfer(dims);
-            recursive = graph != null && graph.recursive.contains(method);
+            recursive = graph != null && graph.recursive.contains(ir.getMethod());
             ir.getExceptionEntries().forEach(e -> handlers.add(e.handler()));
             if (graph != null) {
                 for (Stmt s : ir) {
@@ -99,6 +101,7 @@ final class BoundsSolver {
         final Map<CFGEdge<Stmt>, Slot> exits = new LinkedHashMap<>();
         final List<Link> callers = new ArrayList<>();
         final Map<Invoke, List<Link>> calls = new HashMap<>();
+        final Set<Invoke> opaque = new HashSet<>();
         boolean root;
         int remaining;
 
@@ -110,7 +113,7 @@ final class BoundsSolver {
 
         Octagon at(Stmt s) {
             Slot slot = in.get(s);
-            return slot == null ? null : slot.fact;
+            return slot == null ? null : body.dims.fields.before(s, slot.fact);
         }
 
         List<Invoke> push(Invoke site, int k) {
@@ -143,13 +146,23 @@ final class BoundsSolver {
     private final int maxContexts;
     private long cells;
 
-    BoundsSolver(List<JMethod> methods, Dimensions.Mode mode, CallGraph graph, int k, int maxContexts) {
+    BoundsSolver(List<JMethod> methods, Dimensions.Mode mode, CallGraph graph, int k,
+                 int maxContexts, boolean trackFields) {
         this.graph = graph;
         this.k = k;
         this.maxContexts = maxContexts;
+        Map<JMethod, CFG<Stmt>> cfgs = new LinkedHashMap<>();
+        Map<JMethod, Fields> fields = new LinkedHashMap<>();
+        var builder = new CFGBuilder(AnalysisConfig.of(CFGBuilder.ID, "exception", null, "dump", false));
+        for (var m : methods) {
+            var cfg = builder.analyze(m.getIR());
+            cfgs.put(m, cfg);
+            fields.put(m, new Fields(cfg, trackFields));
+        }
+        if (trackFields) Fields.plan(fields, graph);
         Map<JMethod, Dimensions> spaces = new LinkedHashMap<>();
         for (var m : methods) {
-            Body body = new Body(m, mode, graph);
+            Body body = new Body(cfgs.get(m), fields.get(m), mode, graph);
             bodies.put(m, body);
             spaces.put(m, body.dims);
         }
@@ -208,8 +221,7 @@ final class BoundsSolver {
         for (Frame f : frames) narrow(f);
         for (int i = frames.size() - 1; i >= 0; i--) narrow(frames.get(i));
         if (graph != null) {
-            long opaque = frames.stream().flatMap(f -> f.calls.keySet().stream())
-                    .filter(s -> graph.targets(s).opaque()).count();
+            long opaque = frames.stream().mapToLong(f -> f.opaque.size()).sum();
             System.out.printf("Interprocedural k=%d: %d roots, %d method contexts, %d sites with opaque targets%n",
                     k, graph.roots.size(), frames.size(), opaque);
         }
@@ -232,17 +244,42 @@ final class BoundsSolver {
         if (first && entry) {
             // Normal CFGs omit exceptional edges. Seed handlers independently of
             // the normal predecessor facts, including after a nonreturning call.
-            for (Stmt handler : f.body.handlers) offer(f, handler, Octagon.top(f.body.dims));
+            for (Stmt handler : f.body.handlers) offer(f, handler, Octagon.top(f.body.dims).havoc());
         }
+    }
+
+    // Resolve e.g. this.advance() from the caller's new Queue(...) when the
+    // allocation can be traced through this clone's suffix of call sites.
+    private CallGraph.Targets targets(Frame caller, Invoke call) {
+        var possible = graph.targets(call);
+        if (!(call.getInvokeExp() instanceof InvokeInstanceExp exp) || call.isSpecial()
+                || possible.methods().isEmpty() || !possible.opaque() && possible.methods().size() == 1)
+            return possible;
+        Fields fields = caller.body.dims.fields;
+        Fields.Base base = fields.base(call, exp.getBase());
+        for (int i = caller.context.size() - 1; i >= 0 && base.input(); i--) {
+            Invoke site = caller.context.get(i);
+            var arg = Fields.actual(fields.ir, site, base.ref());
+            fields = bodies.get(site.getContainer()).dims.fields;
+            base = fields.base(site, arg);
+        }
+        if (base.site() instanceof New n && n.getRValue() instanceof NewInstance a) {
+            var impl = World.get().getClassHierarchy().dispatch(a.getType().getJClass(), call.getMethodRef());
+            if (impl != null && possible.methods().contains(impl))
+                return new CallGraph.Targets(List.of(impl), false);
+        }
+        return possible;
     }
 
     private List<Link> connect(Point site, Invoke call) {
         Frame caller = site.frame;
         List<Invoke> context = caller.push(call, k);
         List<Link> links = new ArrayList<>();
-        for (var method : graph.targets(call).methods()) {
+        var targets = targets(caller, call);
+        if (targets.opaque()) caller.opaque.add(call);
+        for (var method : targets.methods()) {
             Frame target = frame(bodies.get(method), context);
-            var binding = new CallBinding(caller.body.dims, call, target.body.cfg.getIR(), target.body.dims);
+            var binding = new CallBinding(caller.body.dims, call, target.body.dims);
             Link link = new Link(site, target, binding);
             links.add(link);
             target.callers.add(link);
@@ -261,7 +298,7 @@ final class BoundsSolver {
 
         // An unknown target can return normally with any value. A known target
         // with no reachable Return contributes no normal successor yet.
-        Octagon out = graph.targets(call).opaque()
+        Octagon out = caller.opaque.contains(call)
                 ? body.transfer.edge(edge, body.transfer.statement(s, before)) : null;
         for (Link link : caller.calls.get(call)) {
             for (var e : link.target.exits.entrySet()) {

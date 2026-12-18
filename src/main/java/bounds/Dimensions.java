@@ -5,7 +5,6 @@ import pascal.taie.ir.IR;
 import pascal.taie.ir.exp.*;
 import pascal.taie.ir.stmt.*;
 import pascal.taie.language.classes.JMethod;
-import pascal.taie.language.type.IntType;
 import pascal.taie.language.type.ArrayType;
 import pascal.taie.language.type.PrimitiveType;
 import pascal.taie.util.graph.Dominators;
@@ -28,7 +27,7 @@ final class Dimensions {
     final List<Dim> dims = new ArrayList<>();
     List<List<Cell>> groups;
     final Map<Var, Var> snapshots = new LinkedHashMap<>();
-    final Var savedArgument;
+    final Fields fields;
     final Map<If, Division> divisions = new HashMap<>();
     final Set<Stmt> headers = new HashSet<>();
     boolean truncated;
@@ -48,12 +47,12 @@ final class Dimensions {
         return null;
     }
 
-    Dimensions(IR ir, CFG<Stmt> cfg, Mode mode, boolean inter) {
+    Dimensions(IR ir, CFG<Stmt> cfg, Mode mode, boolean inter, Fields fields) {
         this.mode = mode;
+        this.fields = fields;
         Set<Var> relevant = new LinkedHashSet<>();
         Map<Var, Set<Var>> sources = new HashMap<>();
         Set<Dim> extra = new LinkedHashSet<>();
-        boolean needsSavedArgument = false;
         Set<Stmt> handlers = new HashSet<>();
         ir.getExceptionEntries().forEach(e -> handlers.add(e.handler()));
         for (Stmt s : ir) {
@@ -88,13 +87,14 @@ final class Dimensions {
             }
         }
         for (Stmt s : ir) {
+            if (s instanceof StoreField store && fields.accesses.containsKey(store))
+                relevant.add(store.getRValue());
+            if (s instanceof LoadField load && fields.accesses.containsKey(load))
+                relevant.add(load.getLValue());
             if (inter && s instanceof Invoke call) {
                 var args = call.getInvokeExp().getArgs();
                 relevant.addAll(args);
-                if (call.getResult() != null) {
-                    relevant.add(call.getResult());
-                    if (args.contains(call.getResult())) needsSavedArgument = true;
-                }
+                if (call.getResult() != null) relevant.add(call.getResult());
             }
             if (inter && s instanceof Return ret && ret.getValue() != null) relevant.add(ret.getValue());
             if (s instanceof If || s instanceof SwitchStmt) {
@@ -113,7 +113,8 @@ final class Dimensions {
             if (!v.isConst() && (integer(v) || v.getType() instanceof ArrayType)) add(new Dim(v, 1));
         }
         // Private coordinates only. The original IR is shared by every clone.
-        int id = ir.getVars().size();
+        for (Var v : fields.cells.values()) add(new Dim(v, 1));
+        int id = ir.getVars().size() + fields.cells.size();
         if (inter) {
             for (Var p : ir.getParams()) {
                 if (node(p) < 0 || !sources.containsKey(p)) continue;
@@ -121,10 +122,16 @@ final class Dimensions {
                 snapshots.put(p, frozen);
                 add(new Dim(frozen, 1));
             }
+            for (var entry : fields.cells.entrySet()) {
+                var key = entry.getKey();
+                Var v = entry.getValue();
+                if (key.shared() && fields.modified(key) && node(v) >= 0) {
+                    Var frozen = new Var(ir.getMethod(), "@in_" + v.getIndex(), v.getType(), id++);
+                    snapshots.put(v, frozen);
+                    add(new Dim(frozen, 1));
+                }
+            }
         }
-        savedArgument = needsSavedArgument
-                ? new Var(ir.getMethod(), "@old", IntType.INT, id) : null;
-        if (savedArgument != null) add(new Dim(savedArgument, 1));
         if (mode != Mode.INTERVAL && mode != Mode.OCTAGON) {
             for (Dim d : extra) {
                 if (d.factor > 1 && d.factor <= MAX_FACTOR && node(d.var) >= 0) add(d);
@@ -199,16 +206,33 @@ final class Dimensions {
             if (space.mode == Mode.INTERVAL || space.mode == Mode.OCTAGON) continue;
             space.dims.stream().filter(d -> d.factor > 1).forEach(work::addLast);
             space.snapshots.forEach((p, frozen) -> link(links, p, frozen));
+            space.fields.accesses.forEach((s, key) -> {
+                Var cell = space.fields.cells.get(key);
+                if (cell == null) return;
+                if (s instanceof LoadField load) link(links, cell, load.getLValue());
+                if (s instanceof StoreField store) link(links, cell, store.getRValue());
+            });
             for (Stmt stmt : entry.getKey().getIR()) {
                 if (stmt instanceof Copy copy) link(links, copy.getLValue(), copy.getRValue());
                 if (stmt instanceof Unary u && u.getRValue() instanceof ArrayLengthExp len)
                     link(links, len.getBase(), u.getLValue());
                 if (!(stmt instanceof Invoke call)) continue;
                 List<Var> args = call.getInvokeExp().getArgs();
-                if (call.getResult() != null && args.contains(call.getResult()))
-                    link(links, call.getResult(), space.savedArgument);
                 for (var target : calls.targets(call).methods()) {
                     IR ir = target.getIR();
+                    Fields callee = spaces.get(target).fields;
+                    callee.cells.forEach((key, v) -> {
+                        if (!key.shared()) return;
+                        Var local = space.fields.cells.get(space.fields.map(call, callee, key));
+                        if (local != null) link(links, local, v);
+                    });
+                    // A scale used on the result object may be needed inside its factory.
+                    for (var key : space.fields.returned(call)) {
+                        for (Return r : callee.returns) {
+                            Var field = callee.cells.get(callee.returnedAt(r, key));
+                            if (field != null) link(links, field, space.fields.cells.get(key));
+                        }
+                    }
                     for (int k = 0; k < args.size(); k++) link(links, args.get(k), ir.getParam(k));
                     if (call.getResult() != null) {
                         for (Var v : ir.getReturnVars()) link(links, v, call.getResult());

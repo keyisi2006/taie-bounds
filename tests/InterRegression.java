@@ -1,4 +1,3 @@
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
 
@@ -23,20 +22,9 @@ public class InterRegression extends Regression {
         witness("otherArray", () -> InterCases.otherArray(new int[1], new int[0], 0));
     }
 
-    private static List<String[]> rows(String name) throws Exception {
-        var lines = Files.readAllLines(dir.resolve(name + ".tsv"));
-        return lines.stream().skip(1).map(line -> line.split("\t")).toList();
-    }
-
-    private static String method(String[] columns) {
-        String sig = columns[0];
-        int paren = sig.indexOf('(');
-        return sig.substring(sig.lastIndexOf(' ', paren) + 1, paren);
-    }
-
     private static Map<String, String> statuses(String name, int size) throws Exception {
         var result = new LinkedHashMap<String, String>();
-        var rows = rows(name);
+        var rows = rows(dir, name);
         check(rows.size() == size, "Access count: " + name + " " + rows.size());
         for (var r : rows) {
             if (r[6].equals("SAFE"))
@@ -60,7 +48,7 @@ public class InterRegression extends Regression {
         expect(status, "UNKNOWN", "dispatch", "mixedTargets");
         expect(status, k == 0 ? "UNKNOWN" : "SAFE", "increment", "loop");
         expect(status, k == 3 ? "SAFE,SAFE" : "UNKNOWN,SAFE", "depth");
-        var details = rows(name + ".contexts");
+        var details = rows(dir, name + ".contexts");
         var readers = details.stream().filter(r -> method(r).equals("read")).toList();
         if (k == 0) {
             check(readers.size() == 1 && readers.get(0)[6].equals("UNKNOWN"), "Merged read");
