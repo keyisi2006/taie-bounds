@@ -1,18 +1,17 @@
 package bounds;
 
-import pascal.taie.World;
 import pascal.taie.analysis.graph.cfg.CFG;
 import pascal.taie.analysis.graph.cfg.CFGBuilder;
 import pascal.taie.analysis.graph.cfg.CFGEdge;
 import pascal.taie.config.AnalysisConfig;
 import pascal.taie.ir.exp.ArrayAccess;
-import pascal.taie.ir.exp.InvokeInstanceExp;
-import pascal.taie.ir.exp.NewInstance;
 import pascal.taie.ir.stmt.*;
 import pascal.taie.language.classes.JMethod;
 
 import java.util.*;
 import java.util.stream.Collectors;
+
+import static bounds.PointerAnalysis.Instance;
 
 /** One worklist over (method, suffix of call sites, statement). Null facts mean bottom. */
 final class BoundsSolver {
@@ -21,24 +20,18 @@ final class BoundsSolver {
     record Detail(Result result, String context) {}
     record Report(List<Result> results, List<Detail> details) {}
 
-    // CFG, coordinate selection and transfer functions are shared. Only dataflow facts
-    // are cloned. No Tai-e instruction or Var is modified.
+    // Only control-flow metadata is shared. Each context owns a numeric space.
     private static final class Body {
         final CFG<Stmt> cfg;
-        final Dimensions dims;
-        final Transfer transfer;
         final Set<Stmt> handlers = new LinkedHashSet<>();
         final Map<Stmt, Stmt> branchAt = new HashMap<>();
         final Map<Stmt, Stmt> callBefore = new HashMap<>();
-        final Map<List<Invoke>, Frame> frames = new LinkedHashMap<>();
+        final List<Frame> frames = new ArrayList<>();
         final boolean recursive;
-        Octagon initial;
 
-        Body(CFG<Stmt> cfg, Fields fields, Dimensions.Mode mode, CallGraph graph) {
+        Body(CFG<Stmt> cfg, CallGraph graph) {
             this.cfg = cfg;
             var ir = cfg.getIR();
-            dims = new Dimensions(ir, cfg, mode, graph != null, fields);
-            transfer = new Transfer(dims);
             recursive = graph != null && graph.recursive.contains(ir.getMethod());
             ir.getExceptionEntries().forEach(e -> handlers.add(e.handler()));
             if (graph != null) {
@@ -53,17 +46,6 @@ final class BoundsSolver {
                     }
                 }
             }
-        }
-
-        Octagon initial() {
-            if (initial == null) {
-                initial = Octagon.top(dims);
-                for (var e : dims.snapshots.entrySet()) {
-                    var p = e.getKey();
-                    initial = initial.assign(e.getValue(), initial.range(p), p, 1, 0);
-                }
-            }
-            return initial;
         }
     }
 
@@ -94,40 +76,47 @@ final class BoundsSolver {
 
     private static final class Frame {
         final Body body;
-        final List<Invoke> context;
+        final Instance instance;
+        final Dimensions dims;
+        final Transfer transfer;
+        Octagon initial;
         final Map<Stmt, Slot> in = new HashMap<>();
         // javac often funnels true/false or ternary values into one Return.
         // A separate slot per incoming edge retains the alternatives.
         final Map<CFGEdge<Stmt>, Slot> exits = new LinkedHashMap<>();
         final List<Link> callers = new ArrayList<>();
         final Map<Invoke, List<Link>> calls = new HashMap<>();
-        final Set<Invoke> opaque = new HashSet<>();
-        boolean root;
         int remaining;
 
-        Frame(Body body, List<Invoke> context) {
+        Frame(Body body, Instance instance, Dimensions dims) {
             this.body = body;
-            this.context = context;
+            this.instance = instance;
+            this.dims = dims;
+            transfer = new Transfer(dims);
             remaining = 200 * (body.cfg.getIR().getStmts().size() + 1);
         }
 
         Octagon at(Stmt s) {
             Slot slot = in.get(s);
-            return slot == null ? null : body.dims.fields.before(s, slot.fact);
+            if (slot == null || slot.fact == null) return null;
+            return instance.barriers.contains(s) ? slot.fact.havoc() : slot.fact;
         }
 
-        List<Invoke> push(Invoke site, int k) {
-            if (k == 0) return List.of();
-            var sites = new ArrayList<>(context);
-            if (sites.size() == k) sites.remove(0);
-            sites.add(site);
-            return List.copyOf(sites);
+        Octagon initial() {
+            if (initial == null) {
+                initial = Octagon.top(dims);
+                for (var e : dims.snapshots.entrySet()) {
+                    var p = e.getKey();
+                    initial = initial.assign(e.getValue(), initial.range(p), p, 1, 0);
+                }
+            }
+            return initial;
         }
 
         String label(int k) {
             if (k == 0) return "*";
-            if (context.isEmpty()) return "ROOT";
-            return context.stream().map(s -> s.getContainer().getSignature()
+            if (instance.context.isEmpty()) return "ROOT";
+            return instance.context.stream().map(s -> s.getContainer().getSignature()
                     + "@" + s.getIndex() + "(L" + s.getLineNumber() + ")")
                     .collect(Collectors.joining(" -> "));
         }
@@ -143,52 +132,49 @@ final class BoundsSolver {
     private final Set<Point> queued = new HashSet<>();
     private final Queue<Point> queue = new ArrayDeque<>();
     private final List<Frame> frames = new ArrayList<>();
-    private final int maxContexts;
+    private final Map<Instance, Dimensions> spaces = new LinkedHashMap<>();
+    private final Map<Instance, Frame> active = new LinkedHashMap<>();
     private long cells;
 
     BoundsSolver(List<JMethod> methods, Dimensions.Mode mode, CallGraph graph, int k,
                  int maxContexts, boolean trackFields) {
         this.graph = graph;
         this.k = k;
-        this.maxContexts = maxContexts;
         Map<JMethod, CFG<Stmt>> cfgs = new LinkedHashMap<>();
-        Map<JMethod, Fields> fields = new LinkedHashMap<>();
         var builder = new CFGBuilder(AnalysisConfig.of(CFGBuilder.ID, "exception", null, "dump", false));
         for (var m : methods) {
             var cfg = builder.analyze(m.getIR());
             cfgs.put(m, cfg);
-            fields.put(m, new Fields(cfg, trackFields));
+            bodies.put(m, new Body(cfg, graph));
         }
-        if (trackFields) Fields.plan(fields, graph);
-        Map<JMethod, Dimensions> spaces = new LinkedHashMap<>();
-        for (var m : methods) {
-            Body body = new Body(cfgs.get(m), fields.get(m), mode, graph);
-            bodies.put(m, body);
-            spaces.put(m, body.dims);
-        }
-        if (graph != null) Dimensions.connect(spaces, graph);
+
+        var owners = new PointerAnalysis(cfgs, graph, k, maxContexts).solve();
+        var plans = HeapPlan.select(owners, graph != null, trackFields);
+        plans.forEach((owner, plan) -> spaces.put(owner, new Dimensions(plan, mode, graph != null)));
+        if (graph != null) Dimensions.connect(spaces);
     }
 
-    private Frame frame(Body body, List<Invoke> context) {
-        Frame f = body.frames.get(context);
+    private Frame frame(Instance instance) {
+        Frame f = active.get(instance);
         if (f == null) {
-            if (frames.size() >= maxContexts) throw new Budget("context-budget");
-            long n = 2L * body.dims.dims.size();
+            Body body = bodies.get(instance.cfg.getIR().getMethod());
+            var dims = spaces.get(instance);
+            long n = 2L * dims.dims.size();
             long cost = n * n * (body.cfg.getIR().getStmts().size() + 1);
             if (cost > 12_000_000L || (cells += cost) > 24_000_000L) throw new Budget("matrix-budget");
-            f = new Frame(body, context);
-            body.frames.put(context, f);
+            f = new Frame(body, instance, dims);
+            active.put(instance, f);
+            body.frames.add(f);
             frames.add(f);
         }
         return f;
     }
 
     Report solve(String note) {
-        for (var e : bodies.entrySet()) {
-            if (graph != null && !graph.roots.contains(e.getKey())) continue;
-            Frame f = frame(e.getValue(), List.of());
-            f.root = true;
-            offer(f, f.body.cfg.getEntry(), f.body.initial());
+        for (var owner : spaces.keySet()) {
+            if (!owner.root) continue;
+            Frame f = frame(owner);
+            offer(f, f.body.cfg.getEntry(), f.initial());
         }
         while (!queue.isEmpty()) {
             Point p = queue.remove();
@@ -200,7 +186,7 @@ final class BoundsSolver {
                 for (Link link : links) {
                     Frame target = link.target;
                     offer(target, target.body.cfg.getEntry(),
-                            link.binding.arguments(f.at(call), target.body.initial()));
+                            link.binding.arguments(f.at(call), target.initial()));
                 }
             }
             Stmt tail = f.body.branchAt.getOrDefault(p.stmt, p.stmt);
@@ -221,9 +207,11 @@ final class BoundsSolver {
         for (Frame f : frames) narrow(f);
         for (int i = frames.size() - 1; i >= 0; i--) narrow(frames.get(i));
         if (graph != null) {
-            long opaque = frames.stream().mapToLong(f -> f.opaque.size()).sum();
-            System.out.printf("Interprocedural k=%d: %d roots, %d method contexts, %d sites with opaque targets%n",
-                    k, graph.roots.size(), frames.size(), opaque);
+            var sizes = frames.stream().mapToInt(f -> f.dims.dims.size()).summaryStatistics();
+            System.out.printf(Locale.ROOT, "Interprocedural k=%d: %d roots, %d pointer contexts, "
+                    + "%d numeric contexts, %.2f mean / %d max dimensions, %d estimated DBM cells%n",
+                    k, graph.roots.size(), spaces.size(), frames.size(), sizes.getAverage(),
+                    frames.isEmpty() ? 0 : sizes.getMax(), cells);
         }
         return report(note, false);
     }
@@ -237,49 +225,23 @@ final class BoundsSolver {
         Slot slot = f.in.computeIfAbsent(s, ignored -> new Slot());
         boolean first = slot.fact == null;
         boolean entry = s == f.body.cfg.getEntry();
-        int delay = f.body.dims.headers.contains(s) ? 1
+        int delay = f.dims.headers.contains(s) ? 1
                 : entry && f.body.recursive ? 3 : Integer.MAX_VALUE;
         if (!slot.update(incoming, delay)) return;
         enqueue(new Point(f, s));
         if (first && entry) {
             // Normal CFGs omit exceptional edges. Seed handlers independently of
             // the normal predecessor facts, including after a nonreturning call.
-            for (Stmt handler : f.body.handlers) offer(f, handler, Octagon.top(f.body.dims).havoc());
+            for (Stmt handler : f.body.handlers) offer(f, handler, Octagon.top(f.dims).havoc());
         }
-    }
-
-    // Resolve e.g. this.advance() from the caller's new Queue(...) when the
-    // allocation can be traced through this clone's suffix of call sites.
-    private CallGraph.Targets targets(Frame caller, Invoke call) {
-        var possible = graph.targets(call);
-        if (!(call.getInvokeExp() instanceof InvokeInstanceExp exp) || call.isSpecial()
-                || possible.methods().isEmpty() || !possible.opaque() && possible.methods().size() == 1)
-            return possible;
-        Fields fields = caller.body.dims.fields;
-        Fields.Base base = fields.base(call, exp.getBase());
-        for (int i = caller.context.size() - 1; i >= 0 && base.input(); i--) {
-            Invoke site = caller.context.get(i);
-            var arg = Fields.actual(fields.ir, site, base.ref());
-            fields = bodies.get(site.getContainer()).dims.fields;
-            base = fields.base(site, arg);
-        }
-        if (base.site() instanceof New n && n.getRValue() instanceof NewInstance a) {
-            var impl = World.get().getClassHierarchy().dispatch(a.getType().getJClass(), call.getMethodRef());
-            if (impl != null && possible.methods().contains(impl))
-                return new CallGraph.Targets(List.of(impl), false);
-        }
-        return possible;
     }
 
     private List<Link> connect(Point site, Invoke call) {
         Frame caller = site.frame;
-        List<Invoke> context = caller.push(call, k);
         List<Link> links = new ArrayList<>();
-        var targets = targets(caller, call);
-        if (targets.opaque()) caller.opaque.add(call);
-        for (var method : targets.methods()) {
-            Frame target = frame(bodies.get(method), context);
-            var binding = new CallBinding(caller.body.dims, call, target.body.dims);
+        for (var edge : caller.instance.calls.get(call).targets()) {
+            Frame target = frame(edge.owner());
+            var binding = new CallBinding(caller.dims, call, target.dims, edge);
             Link link = new Link(site, target, binding);
             links.add(link);
             target.callers.add(link);
@@ -294,18 +256,18 @@ final class BoundsSolver {
         Octagon before = caller.at(s);
         if (before == null) return null;
         if (graph == null || !(s instanceof Invoke call))
-            return body.transfer.edge(edge, body.transfer.statement(s, before));
+            return caller.transfer.edge(edge, caller.transfer.statement(s, before));
 
         // An unknown target can return normally with any value. A known target
         // with no reachable Return contributes no normal successor yet.
-        Octagon out = caller.opaque.contains(call)
-                ? body.transfer.edge(edge, body.transfer.statement(s, before)) : null;
+        Octagon out = caller.instance.calls.get(call).opaque()
+                ? caller.transfer.edge(edge, caller.transfer.statement(s, before)) : null;
         for (Link link : caller.calls.get(call)) {
             for (var e : link.target.exits.entrySet()) {
                 Octagon exit = e.getValue().fact;
                 if (exit == null) continue;
                 Return ret = (Return) e.getKey().target();
-                Octagon resumed = body.transfer.edge(edge, link.binding.resume(before, ret, exit));
+                Octagon resumed = caller.transfer.edge(edge, link.binding.resume(before, ret, exit));
                 out = out == null ? resumed : out.join(resumed);
             }
         }
@@ -314,12 +276,12 @@ final class BoundsSolver {
 
     private void narrow(Frame f) {
         Stmt entry = f.body.cfg.getEntry();
-        if (!f.root && f.in.containsKey(entry)) {
+        if (!f.instance.root && f.in.containsKey(entry)) {
             Octagon input = null;
             for (Link link : f.callers) {
                 Octagon before = link.site.frame.at(link.site.stmt);
                 if (before == null) continue;
-                Octagon projected = link.binding.arguments(before, f.body.initial());
+                Octagon projected = link.binding.arguments(before, f.initial());
                 input = input == null ? projected : input.join(projected);
             }
             f.in.get(entry).refine(input);
@@ -341,39 +303,40 @@ final class BoundsSolver {
         List<Detail> details = new ArrayList<>();
         for (Body body : bodies.values()) {
             String note = reason != null ? reason : body.frames.isEmpty() ? "no-context"
-                    : body.dims.truncated ? "dimension-cap" : "-";
+                    : body.frames.stream().anyMatch(f -> f.dims.truncated) ? "dimension-cap" : "-";
             for (Stmt s : body.cfg.getIR()) {
                 ArrayAccess a = Dimensions.access(s);
                 if (a == null) continue;
-                Octagon combined = null;
-                if (!failed) for (Frame f : body.frames.values()) {
+                // Clones have different DBM coordinates. Aggregate the two
+                // necessary bounds directly instead of joining unlike matrices.
+                long low = Long.MAX_VALUE, high = Long.MIN_VALUE;
+                int dimensions = 0;
+                if (!failed) for (Frame f : body.frames) {
                     Octagon fact = f.at(s);
-                    combined = combined == null ? fact : combined.join(fact);
-                    details.add(new Detail(result(body, s, a, fact, note, false),
+                    long min = fact == null ? Long.MAX_VALUE : fact.range(a.getIndex()).low();
+                    long upper = fact == null ? Long.MIN_VALUE : fact.upper(a.getIndex(), a.getBase(), false);
+                    int size = f.dims.dims.size();
+                    String localNote = reason != null ? reason : f.dims.truncated ? "dimension-cap" : "-";
+                    details.add(new Detail(result(body, s, a, min, upper, size, localNote, false),
                             graph == null ? "INTRA" : f.label(k)));
+                    low = Math.min(low, min);
+                    high = Math.max(high, upper);
+                    dimensions = Math.max(dimensions, size);
                 }
-                results.add(result(body, s, a, combined, note, failed));
+                results.add(result(body, s, a, low, high, dimensions, note, failed));
             }
         }
         return new Report(results, details);
     }
 
-    private static Result result(Body body, Stmt s, ArrayAccess a, Octagon fact, String note, boolean failed) {
-        String status, lower = "-", upper = "-";
-        if (failed) {
-            status = "UNKNOWN";
-        } else if (fact == null) {
-            status = "UNREACHABLE";
-        } else {
-            long min = fact.range(a.getIndex()).low();
-            long rel = fact.upper(a.getIndex(), a.getBase(), false);
-            lower = Long.toString(min);
-            upper = Long.toString(rel);
-            status = min >= 0 && rel < 0 ? "SAFE" : "UNKNOWN";
-        }
+    private static Result result(Body body, Stmt s, ArrayAccess a, long min, long rel,
+                                 int dimensions, String note, boolean failed) {
+        boolean reached = min != Long.MAX_VALUE;
+        String status = failed ? "UNKNOWN" : !reached ? "UNREACHABLE"
+                : min >= 0 && rel < 0 ? "SAFE" : "UNKNOWN";
         return new Result(body.cfg.getIR().getMethod().getSignature(), s.getLineNumber(),
                 s.getIndex(), s instanceof LoadArray ? "read" : "write",
-                a.getBase().getName(), a.getIndex().getName(), status, lower, upper,
-                body.dims.dims.size(), note);
+                a.getBase().getName(), a.getIndex().getName(), status,
+                reached ? Long.toString(min) : "-", reached ? Long.toString(rel) : "-", dimensions, note);
     }
 }

@@ -40,3 +40,31 @@ report fields-all "$fields" 'entry:all'
 report fields-session "$fields" 'entry:FieldCases.session'
 report fields-merged "$fields" 'k:0'
 java -ea -cp "build/examples:build/checks:$jar" FieldRegression build/reports
+
+pointers=$4
+report pointers "$pointers" 'k:3'
+report pointers-client "$pointers" 'entry:PointerCases.viaField'
+report pointers-open "$pointers" 'entry:A.push'
+report pointers-merged "$pointers" 'k:0'
+report pointers-cap "$pointers" 'max-contexts:1'
+
+# Every call to use() receives a different allocation, but each clone needs
+# only that queue. The unused queues in noise() require no heap dimensions.
+{
+    echo 'class ContextStress {'
+    echo '    static void use(IntQueue q) { q.data[q.tail] = 1; }'
+    for ((i=1; i<=64; i++)); do
+        echo "    static void client$i() { IntQueue q = new IntQueue($i); use(q); q.data[0] = 1; }"
+    done
+    echo '    static void noise() {'
+    for ((i=1; i<=64; i++)); do
+        echo "        IntQueue q$i = new IntQueue($i); int unused$i = q$i.tail;"
+    done
+    echo '        IntQueue live = new IntQueue(1); live.data[live.tail] = 1;'
+    echo '    }'
+    echo '}'
+} >build/ContextStress.java
+javac --release 17 -g -cp build/examples -d build/examples build/ContextStress.java
+report pointer-stress ContextStress,IntQueue 'k:3'
+report stress-merged ContextStress,IntQueue 'k:0'
+java -ea -cp "build/examples:build/checks:$jar" PointerRegression build/reports

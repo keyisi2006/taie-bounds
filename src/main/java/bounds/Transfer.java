@@ -15,15 +15,12 @@ final class Transfer {
     Transfer(Dimensions dims) { this.dims = dims; }
 
     Octagon statement(Stmt stmt, Octagon in) {
-        Fields fields = dims.fields;
-        if (fields.enabled) {
-            if (stmt instanceof New n && n.getRValue() instanceof NewInstance) return fields.allocate(n, in);
-            if (stmt instanceof StoreField store) return fields.store(store, in);
-            if (stmt instanceof LoadField load) {
-                Var cell = fields.cells.get(fields.accesses.get(load));
-                return cell == null ? in.forget(load.getLValue()) : copy(in, load.getLValue(), cell);
-            }
-            if (stmt instanceof Invoke call && !objectConstructor(call)) in = in.havoc();
+        var heap = dims.heap;
+        if (heap.enabled) {
+            if (stmt instanceof New n && n.getRValue() instanceof NewInstance) return heap.allocate(n, in);
+            if (stmt instanceof StoreField store) return heap.store(store, in);
+            if (stmt instanceof LoadField load) return heap.load(load, in);
+            if (stmt instanceof Invoke call && !PointerAnalysis.objectConstructor(call)) in = in.havoc();
         }
         ArrayAccess array = access(stmt);
         if (array != null) {
@@ -51,11 +48,6 @@ final class Transfer {
             return affine(in, lhs, neg.getValue(), -1, 0);
         // Loads, unmodelled casts, calls and other unknown definitions kill the old value.
         return in.forget(lhs);
-    }
-
-    private static boolean objectConstructor(Invoke call) {
-        return call.isSpecial() && call.getMethodRef().getName().equals("<init>")
-                && call.getMethodRef().getDeclaringClass().getName().equals("java.lang.Object");
     }
 
     private static Octagon allocate(Octagon in, Var lhs, Var length) {

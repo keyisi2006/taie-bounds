@@ -4,14 +4,14 @@ import pascal.taie.analysis.graph.cfg.CFG;
 import pascal.taie.ir.IR;
 import pascal.taie.ir.exp.*;
 import pascal.taie.ir.stmt.*;
-import pascal.taie.language.classes.JMethod;
-import pascal.taie.language.type.ArrayType;
 import pascal.taie.language.type.PrimitiveType;
 import pascal.taie.util.graph.Dominators;
 
 import java.util.*;
 
-/** The same signed coordinates and reduction groups are shared by one method's facts. */
+import static bounds.PointerAnalysis.Instance;
+
+/** The same signed coordinates and reduction groups are shared by one context's facts. */
 final class Dimensions {
     enum Mode { INTERVAL, OCTAGON, SCALES, NO_STRIDE, FULL }
 
@@ -27,7 +27,7 @@ final class Dimensions {
     final List<Dim> dims = new ArrayList<>();
     List<List<Cell>> groups;
     final Map<Var, Var> snapshots = new LinkedHashMap<>();
-    final Fields fields;
+    final HeapPlan heap;
     final Map<If, Division> divisions = new HashMap<>();
     final Set<Stmt> headers = new HashSet<>();
     boolean truncated;
@@ -47,27 +47,22 @@ final class Dimensions {
         return null;
     }
 
-    Dimensions(IR ir, CFG<Stmt> cfg, Mode mode, boolean inter, Fields fields) {
+    Dimensions(HeapPlan heap, Mode mode, boolean inter) {
         this.mode = mode;
-        this.fields = fields;
-        Set<Var> relevant = new LinkedHashSet<>();
-        Map<Var, Set<Var>> sources = new HashMap<>();
+        this.heap = heap;
+        var cfg = heap.owner.cfg;
+        IR ir = cfg.getIR();
         Set<Dim> extra = new LinkedHashSet<>();
         Set<Stmt> handlers = new HashSet<>();
         ir.getExceptionEntries().forEach(e -> handlers.add(e.handler()));
+        boolean backwardJump = false;
         for (Stmt s : ir) {
-            ArrayAccess access = access(s);
-            if (access != null) {
-                relevant.add(access.getBase());
-                relevant.add(access.getIndex());
-            }
-            if (s instanceof DefinitionStmt<?, ?> def && def.getLValue() instanceof Var v) {
-                Set<Var> deps = sources.computeIfAbsent(v, ignored -> new LinkedHashSet<>());
-                for (RValue use : s.getUses()) if (use instanceof Var u) deps.add(u);
-                if (def.getRValue() instanceof ArithmeticExp a && a.getOperator() == ArithmeticExp.Op.MUL) {
-                    addProduct(extra, a.getOperand1(), a.getOperand2());
-                    addProduct(extra, a.getOperand2(), a.getOperand1());
-                }
+            if (s instanceof JumpStmt jump)
+                for (Stmt t : jump.getTargets()) if (t.getIndex() <= s.getIndex()) backwardJump = true;
+            if (s instanceof Binary b && b.getRValue() instanceof ArithmeticExp a
+                    && a.getOperator() == ArithmeticExp.Op.MUL) {
+                addProduct(extra, a.getOperand1(), a.getOperand2());
+                addProduct(extra, a.getOperand2(), a.getOperand1());
             }
             if (s instanceof If branch && !handlers.contains(s)) {
                 // Only fold a division on the sole incoming edge. Both operands must still
@@ -86,46 +81,22 @@ final class Dimensions {
                 }
             }
         }
-        for (Stmt s : ir) {
-            if (s instanceof StoreField store && fields.accesses.containsKey(store))
-                relevant.add(store.getRValue());
-            if (s instanceof LoadField load && fields.accesses.containsKey(load))
-                relevant.add(load.getLValue());
-            if (inter && s instanceof Invoke call) {
-                var args = call.getInvokeExp().getArgs();
-                relevant.addAll(args);
-                if (call.getResult() != null) relevant.add(call.getResult());
-            }
-            if (inter && s instanceof Return ret && ret.getValue() != null) relevant.add(ret.getValue());
-            if (s instanceof If || s instanceof SwitchStmt) {
-                for (RValue use : s.getUses()) if (use instanceof Var u) relevant.add(u);
-            }
-        }
-        if (inter) relevant.addAll(ir.getParams());
-        Deque<Var> queue = new ArrayDeque<>(relevant);
-        while (!queue.isEmpty()) {
-            for (Var u : sources.getOrDefault(queue.removeFirst(), Set.of())) {
-                if (relevant.add(u)) queue.addLast(u);
-            }
-        }
-        findLoops(cfg, extra);
-        for (Var v : relevant) {
-            if (!v.isConst() && (integer(v) || v.getType() instanceof ArrayType)) add(new Dim(v, 1));
-        }
-        // Private coordinates only. The original IR is shared by every clone.
-        for (Var v : fields.cells.values()) add(new Dim(v, 1));
-        int id = ir.getVars().size() + fields.cells.size();
+        if (backwardJump) findLoops(cfg, extra);
+        for (Var v : heap.locals) add(new Dim(v, 1));
+        // Only the locations selected for this clone are materialized.
+        for (Var v : heap.cells.values()) add(new Dim(v, 1));
+        int id = ir.getVars().size() + heap.cells.size();
         if (inter) {
             for (Var p : ir.getParams()) {
-                if (node(p) < 0 || !sources.containsKey(p)) continue;
+                if (node(p) < 0 || !heap.reassigned.contains(p)) continue;
                 Var frozen = new Var(ir.getMethod(), "@in_" + p.getIndex(), p.getType(), id++);
                 snapshots.put(p, frozen);
                 add(new Dim(frozen, 1));
             }
-            for (var entry : fields.cells.entrySet()) {
+            for (var entry : heap.cells.entrySet()) {
                 var key = entry.getKey();
                 Var v = entry.getValue();
-                if (key.shared() && fields.modified(key) && node(v) >= 0) {
+                if (!snapshots.containsKey(v) && heap.owner.input(key) && heap.writes.contains(key) && node(v) >= 0) {
                     Var frozen = new Var(ir.getMethod(), "@in_" + v.getIndex(), v.getType(), id++);
                     snapshots.put(v, frozen);
                     add(new Dim(frozen, 1));
@@ -196,65 +167,73 @@ final class Dimensions {
         return true;
     }
 
-    /** Propagate coefficient choices, never bounds, through call and copy chains.
-     * A forwarding method may need 2*i even when its own IR never multiplies i. */
-    static void connect(Map<JMethod, Dimensions> spaces, CallGraph calls) {
-        Map<Var, Set<Var>> links = new HashMap<>();
-        Deque<Dim> work = new ArrayDeque<>();
+    // A Tai-e local is shared by the clones of its method. Its coordinate
+    // in the dimension-selection graph must include the clone's space.
+    private record Coordinate(Dimensions space, Var var) {}
+    private record Scale(Coordinate coordinate, int factor) {}
+
+    static void connect(Map<Instance, Dimensions> spaces) {
+        if (spaces.values().stream().noneMatch(Dimensions::scaled)) {
+            spaces.values().forEach(d -> d.groups = List.of());
+            return;
+        }
+        Map<Coordinate, Set<Coordinate>> links = new HashMap<>();
+        Deque<Scale> work = new ArrayDeque<>();
         for (var entry : spaces.entrySet()) {
             Dimensions space = entry.getValue();
             if (space.mode == Mode.INTERVAL || space.mode == Mode.OCTAGON) continue;
-            space.dims.stream().filter(d -> d.factor > 1).forEach(work::addLast);
-            space.snapshots.forEach((p, frozen) -> link(links, p, frozen));
-            space.fields.accesses.forEach((s, key) -> {
-                Var cell = space.fields.cells.get(key);
-                if (cell == null) return;
-                if (s instanceof LoadField load) link(links, cell, load.getLValue());
-                if (s instanceof StoreField store) link(links, cell, store.getRValue());
-            });
-            for (Stmt stmt : entry.getKey().getIR()) {
-                if (stmt instanceof Copy copy) link(links, copy.getLValue(), copy.getRValue());
-                if (stmt instanceof Unary u && u.getRValue() instanceof ArrayLengthExp len)
-                    link(links, len.getBase(), u.getLValue());
-                if (!(stmt instanceof Invoke call)) continue;
-                List<Var> args = call.getInvokeExp().getArgs();
-                for (var target : calls.targets(call).methods()) {
-                    IR ir = target.getIR();
-                    Fields callee = spaces.get(target).fields;
-                    callee.cells.forEach((key, v) -> {
-                        if (!key.shared()) return;
-                        Var local = space.fields.cells.get(space.fields.map(call, callee, key));
-                        if (local != null) link(links, local, v);
+            space.dims.stream().filter(d -> d.factor > 1).forEach(d ->
+                    work.addLast(new Scale(new Coordinate(space, d.var), d.factor)));
+            space.snapshots.forEach((p, frozen) -> space.link(links, p, space, frozen));
+            var owner = entry.getKey();
+            owner.accesses.forEach((s, access) -> {
+                if (s instanceof LoadField load) {
+                    for (var loc : access.locations())
+                        space.link(links, load.getLValue(), space, space.heap.cells.get(loc));
+                } else if (s instanceof StoreField store) {
+                    space.heap.cells.forEach((loc, field) -> {
+                        if (access.mayWrite(loc)) space.link(links, store.getRValue(), space, field);
                     });
-                    // A scale used on the result object may be needed inside its factory.
-                    for (var key : space.fields.returned(call)) {
-                        for (Return r : callee.returns) {
-                            Var field = callee.cells.get(callee.returnedAt(r, key));
-                            if (field != null) link(links, field, space.fields.cells.get(key));
-                        }
-                    }
-                    for (int k = 0; k < args.size(); k++) link(links, args.get(k), ir.getParam(k));
+                }
+            });
+            for (Stmt stmt : owner.cfg.getIR()) {
+                if (stmt instanceof Copy copy) space.link(links, copy.getLValue(), space, copy.getRValue());
+                if (stmt instanceof Unary u && u.getRValue() instanceof ArrayLengthExp len)
+                    space.link(links, len.getBase(), space, u.getLValue());
+            }
+            owner.calls.forEach((call, edge) -> {
+                List<Var> args = call.getInvokeExp().getArgs();
+                for (var target : edge.targets()) {
+                    var callee = spaces.get(target.owner());
+                    IR ir = target.owner().cfg.getIR();
+                    callee.heap.cells.forEach((loc, v) -> {
+                        if (callee.heap.carries(target, loc))
+                            space.link(links, space.heap.cells.get(loc), callee, v);
+                    });
+                    for (int i = 0; i < args.size(); i++)
+                        space.link(links, args.get(i), callee, ir.getParam(i));
                     if (call.getResult() != null) {
-                        for (Var v : ir.getReturnVars()) link(links, v, call.getResult());
+                        for (Var v : ir.getReturnVars()) space.link(links, call.getResult(), callee, v);
                     }
                 }
-            }
+            });
         }
         while (!work.isEmpty()) {
-            Dim source = work.removeFirst();
-            for (Var v : links.getOrDefault(source.var, Set.of())) {
-                Dimensions dst = spaces.get(v.getMethod());
-                Dim d = new Dim(v, source.factor);
-                if (dst.node(v) >= 0 && dst.add(d)) work.addLast(d);
+            Scale source = work.removeFirst();
+            for (var dst : links.getOrDefault(source.coordinate, Set.of())) {
+                if (dst.space.add(new Dim(dst.var, source.factor)))
+                    work.addLast(new Scale(dst, source.factor));
             }
         }
         spaces.values().forEach(d -> d.groups = d.makeGroups());
     }
 
-    private static void link(Map<Var, Set<Var>> links, Var a, Var b) {
-        if (a.isConst() || b.isConst()) return;
-        links.computeIfAbsent(a, unused -> new LinkedHashSet<>()).add(b);
-        links.computeIfAbsent(b, unused -> new LinkedHashSet<>()).add(a);
+    private void link(Map<Coordinate, Set<Coordinate>> links, Var a, Dimensions other, Var b) {
+        if (a == null || b == null || node(a) < 0 || other.node(b) < 0) return;
+        var x = new Coordinate(this, a);
+        var y = new Coordinate(other, b);
+        links.computeIfAbsent(x, unused -> new LinkedHashSet<>()).add(y);
+        links.computeIfAbsent(y, unused -> new LinkedHashSet<>()).add(x);
     }
 
     int node(Var v) { return node(v, 1); }
@@ -276,8 +255,12 @@ final class Dimensions {
         return a;
     }
 
+    private boolean scaled() {
+        return dims.stream().anyMatch(d -> d.factor > 1);
+    }
+
     private List<List<Cell>> makeGroups() {
-        if (mode == Mode.INTERVAL || mode == Mode.OCTAGON) return List.of();
+        if (!scaled()) return List.of();
         Map<Direction, List<Cell>> buckets = new LinkedHashMap<>();
         for (int i = 0; i < 2 * dims.size(); i++) for (int j = 0; j < 2 * dims.size(); j++) {
             if (i == j || (mode == Mode.SCALES && j != (i ^ 1))) continue;

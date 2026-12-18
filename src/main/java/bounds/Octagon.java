@@ -182,10 +182,10 @@ final class Octagon {
 
     /** Opaque effects propagate through wrappers even when they name no fields. */
     Octagon havoc() {
-        if (!space.fields.enabled) return this;
+        if (!space.heap.enabled) return this;
         Octagon out = copy();
         out.opaqueWrites = true;
-        var fields = space.fields.cells.values();
+        var fields = space.heap.cells.values();
         for (int i = 0; i < n; i++) if (fields.contains(space.dim(i).var())) {
             for (int j = 0; j < n; j++) if (i != j) out.d[i * n + j] = out.d[j * n + i] = INF;
         }
@@ -250,6 +250,7 @@ final class Octagon {
      * tail' <= length even if length was never passed to the increment method. */
     private Octagon project(Octagon source, List<Binding> inputs, List<Binding> outputs,
                             Set<Var> writes, boolean unknownEffects) {
+        if (inputs.isEmpty() && outputs.isEmpty() && writes.isEmpty() && !unknownEffects) return this;
         // Specialize a shared exit to literal arguments, which have no coordinates.
         for (Binding b : inputs) {
             Integer literal = constant(b.to);
@@ -262,7 +263,7 @@ final class Octagon {
         int size = n;
         for (int i = 0; i < n; i += 2) {
             Var v = space.dim(i).var();
-            boolean changed = writes.contains(v) || unknownEffects && space.fields.cells.containsValue(v);
+            boolean changed = writes.contains(v) || unknownEffects && space.heap.cells.containsValue(v);
             post[i] = changed ? size : i;
             post[i ^ 1] = post[i] ^ 1;
             if (changed) size += 2;
