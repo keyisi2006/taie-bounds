@@ -168,3 +168,9 @@
 - description: find the method that may drop or ignore exceptions
   analysisClass: pascal.taie.analysis.bugfinder.DroppedException
   id: dropped-exception
+
+- description: intraprocedural array bounds checking
+  analysisClass: bounds.BoundsAnalysis
+  id: bounds
+  options:
+    mode: full # interval, octagon, scales, no-stride, full

@@ -1,0 +1,6 @@
+FROM eclipse-temurin:17-jdk-noble
+RUN apt-get update && apt-get install -y --no-install-recommends make tar \
+    && rm -rf /var/lib/apt/lists/*
+ENV GRADLE_USER_HOME=/opt/gradle-cache
+WORKDIR /workspace/handout
+CMD ["bash"]

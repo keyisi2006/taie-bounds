@@ -12,6 +12,8 @@ version = projectVersion
 sourceSets.main { java.srcDir("../src/main/java") }
 
 dependencies {
+    // Keep the same Guava version for the Soot and FlowDroid runtimes.
+    implementation("com.google.guava:guava:33.4.8-jre")
     // Process options
     implementation("info.picocli:picocli:4.7.7")
     // Logger
