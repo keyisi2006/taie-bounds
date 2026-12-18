@@ -3,6 +3,7 @@ package bounds;
 import pascal.taie.ir.exp.Var;
 import pascal.taie.language.type.ArrayType;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -150,6 +151,18 @@ final class Octagon {
         return true;
     }
 
+    /** Only the normal successor knows that this particular access succeeded.
+     * The access itself is always checked against its unrefined incoming fact. */
+    Octagon afterAccess(Var index, Var array) {
+        Range r = range(index);
+        if (r.high < 0) return null;
+        if (r.low >= 0 && upper(index, array, false) < 0) return this;
+        Octagon out = copy();
+        int i = space.node(index);
+        if (i >= 0) out.constrain(i ^ 1, i, 0);
+        return out.assume(index, 1, array, -1) ? out.close() : null;
+    }
+
     Octagon restrictTo(Var x, Range r) {
         Range old = range(x);
         if (old.low > r.high || r.low > old.high) return null;
@@ -193,6 +206,46 @@ final class Octagon {
                 out.constrain(i, t, bound(j, t) + f * c);
                 out.constrain(t, i, bound(t, j) - f * c);
             }
+        }
+        return out.close();
+    }
+
+    /** Simultaneously rename a projection of source into this fact and intersect.
+     * Bindings need not be one-to-one (aliased or repeated actuals, identity returns).
+     * No Var index is ever interpreted in the other method's coordinate space.
+     */
+    record Binding(Var from, Var to) {}
+    private record Coordinate(int from, int to) {}
+
+    Octagon importFacts(Octagon source, List<Binding> bindings) {
+        // Constants have no DBM coordinates. Specialize a shared exit to this call's
+        // literal arguments before using any of its return bounds.
+        for (Binding b : bindings) {
+            Integer literal = constant(b.to);
+            if (literal != null) {
+                source = source.restrictTo(b.from, new Range(literal, literal));
+                if (source == null) return null;
+            }
+        }
+        Octagon out = copy();
+        List<Coordinate> coords = new ArrayList<>();
+        for (Binding b : bindings) {
+            if (space.node(b.to) < 0) continue;
+            Range range = source.range(b.from);
+            for (int i = 0; i < n; i += 2) {
+                if (space.dim(i).var() != b.to) continue;
+                int factor = space.coefficient(i);
+                out.restrict(i, range.times(factor));
+                int from = source.space.node(b.from, factor);
+                if (from >= 0) {
+                    coords.add(new Coordinate(from, i));
+                    coords.add(new Coordinate(from ^ 1, i ^ 1));
+                }
+            }
+        }
+        for (Coordinate a : coords) {
+            for (Coordinate b : coords)
+                out.constrain(a.to, b.to, source.bound(a.from, b.from));
         }
         return out.close();
     }

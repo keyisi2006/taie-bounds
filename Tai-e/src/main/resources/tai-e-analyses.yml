@@ -169,8 +169,13 @@
   analysisClass: pascal.taie.analysis.bugfinder.DroppedException
   id: dropped-exception
 
-- description: intraprocedural array bounds checking
+- description: context-sensitive array bounds checking
   analysisClass: bounds.BoundsAnalysis
   id: bounds
   options:
     mode: full # interval, octagon, scales, no-stride, full
+    inter: true
+    k: 3
+    entry: auto
+    max-contexts: 4096
+    closed-world: false

@@ -15,6 +15,11 @@ final class Transfer {
     Transfer(Dimensions dims) { this.dims = dims; }
 
     Octagon statement(Stmt stmt, Octagon in) {
+        ArrayAccess array = access(stmt);
+        if (array != null) {
+            in = in.afterAccess(array.getIndex(), array.getBase());
+            if (in == null) return null;
+        }
         if (!(stmt instanceof DefinitionStmt<?, ?> def)
                 || !(def.getLValue() instanceof Var lhs) || lhs.isConst()) return in;
         RValue rhs = def.getRValue();

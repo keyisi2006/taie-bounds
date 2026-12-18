@@ -4,6 +4,8 @@ import pascal.taie.analysis.graph.cfg.CFG;
 import pascal.taie.ir.IR;
 import pascal.taie.ir.exp.*;
 import pascal.taie.ir.stmt.*;
+import pascal.taie.language.classes.JMethod;
+import pascal.taie.language.type.IntType;
 import pascal.taie.language.type.ArrayType;
 import pascal.taie.language.type.PrimitiveType;
 import pascal.taie.util.graph.Dominators;
@@ -24,10 +26,12 @@ final class Dimensions {
     private static final int MAX_DIMS = 48;
     final Mode mode;
     final List<Dim> dims = new ArrayList<>();
-    final List<List<Cell>> groups;
+    List<List<Cell>> groups;
+    final Map<Var, Var> snapshots = new LinkedHashMap<>();
+    final Var savedArgument;
     final Map<If, Division> divisions = new HashMap<>();
     final Set<Stmt> headers = new HashSet<>();
-    final boolean truncated;
+    boolean truncated;
     private final Map<Dim, Integer> nodes = new HashMap<>();
 
     static boolean integer(Var v) {
@@ -44,11 +48,12 @@ final class Dimensions {
         return null;
     }
 
-    Dimensions(IR ir, CFG<Stmt> cfg, Mode mode) {
+    Dimensions(IR ir, CFG<Stmt> cfg, Mode mode, boolean inter) {
         this.mode = mode;
         Set<Var> relevant = new LinkedHashSet<>();
         Map<Var, Set<Var>> sources = new HashMap<>();
         Set<Dim> extra = new LinkedHashSet<>();
+        boolean needsSavedArgument = false;
         Set<Stmt> handlers = new HashSet<>();
         ir.getExceptionEntries().forEach(e -> handlers.add(e.handler()));
         for (Stmt s : ir) {
@@ -83,10 +88,20 @@ final class Dimensions {
             }
         }
         for (Stmt s : ir) {
+            if (inter && s instanceof Invoke call) {
+                var args = call.getInvokeExp().getArgs();
+                relevant.addAll(args);
+                if (call.getResult() != null) {
+                    relevant.add(call.getResult());
+                    if (args.contains(call.getResult())) needsSavedArgument = true;
+                }
+            }
+            if (inter && s instanceof Return ret && ret.getValue() != null) relevant.add(ret.getValue());
             if (s instanceof If || s instanceof SwitchStmt) {
                 for (RValue use : s.getUses()) if (use instanceof Var u) relevant.add(u);
             }
         }
+        if (inter) relevant.addAll(ir.getParams());
         Deque<Var> queue = new ArrayDeque<>(relevant);
         while (!queue.isEmpty()) {
             for (Var u : sources.getOrDefault(queue.removeFirst(), Set.of())) {
@@ -97,17 +112,25 @@ final class Dimensions {
         for (Var v : relevant) {
             if (!v.isConst() && (integer(v) || v.getType() instanceof ArrayType)) add(new Dim(v, 1));
         }
+        // Private coordinates only. The original IR is shared by every clone.
+        int id = ir.getVars().size();
+        if (inter) {
+            for (Var p : ir.getParams()) {
+                if (node(p) < 0 || !sources.containsKey(p)) continue;
+                Var frozen = new Var(ir.getMethod(), "@in_" + p.getIndex(), p.getType(), id++);
+                snapshots.put(p, frozen);
+                add(new Dim(frozen, 1));
+            }
+        }
+        savedArgument = needsSavedArgument
+                ? new Var(ir.getMethod(), "@old", IntType.INT, id) : null;
+        if (savedArgument != null) add(new Dim(savedArgument, 1));
         if (mode != Mode.INTERVAL && mode != Mode.OCTAGON) {
             for (Dim d : extra) {
                 if (d.factor > 1 && d.factor <= MAX_FACTOR && node(d.var) >= 0) add(d);
             }
         }
-        truncated = dims.size() > MAX_DIMS;
-        if (truncated) {
-            dims.subList(MAX_DIMS, dims.size()).clear();
-            nodes.entrySet().removeIf(e -> e.getValue() >= 2 * MAX_DIMS);
-        }
-        groups = makeGroups();
+        if (!inter) groups = makeGroups();
     }
 
     private static void addProduct(Set<Dim> extra, Var x, Var y) {
@@ -155,8 +178,59 @@ final class Dimensions {
         }
     }
 
-    private void add(Dim d) {
-        if (nodes.putIfAbsent(d, dims.size() * 2) == null) dims.add(d);
+    private boolean add(Dim d) {
+        if (nodes.containsKey(d)) return false;
+        if (dims.size() >= MAX_DIMS) {
+            truncated = true;
+            return false;
+        }
+        nodes.put(d, dims.size() * 2);
+        dims.add(d);
+        return true;
+    }
+
+    /** Propagate coefficient choices, never bounds, through call and copy chains.
+     * A forwarding method may need 2*i even when its own IR never multiplies i. */
+    static void connect(Map<JMethod, Dimensions> spaces, CallGraph calls) {
+        Map<Var, Set<Var>> links = new HashMap<>();
+        Deque<Dim> work = new ArrayDeque<>();
+        for (var entry : spaces.entrySet()) {
+            Dimensions space = entry.getValue();
+            if (space.mode == Mode.INTERVAL || space.mode == Mode.OCTAGON) continue;
+            space.dims.stream().filter(d -> d.factor > 1).forEach(work::addLast);
+            space.snapshots.forEach((p, frozen) -> link(links, p, frozen));
+            for (Stmt stmt : entry.getKey().getIR()) {
+                if (stmt instanceof Copy copy) link(links, copy.getLValue(), copy.getRValue());
+                if (stmt instanceof Unary u && u.getRValue() instanceof ArrayLengthExp len)
+                    link(links, len.getBase(), u.getLValue());
+                if (!(stmt instanceof Invoke call)) continue;
+                List<Var> args = call.getInvokeExp().getArgs();
+                if (call.getResult() != null && args.contains(call.getResult()))
+                    link(links, call.getResult(), space.savedArgument);
+                for (var target : calls.targets(call).methods()) {
+                    IR ir = target.getIR();
+                    for (int k = 0; k < args.size(); k++) link(links, args.get(k), ir.getParam(k));
+                    if (call.getResult() != null) {
+                        for (Var v : ir.getReturnVars()) link(links, v, call.getResult());
+                    }
+                }
+            }
+        }
+        while (!work.isEmpty()) {
+            Dim source = work.removeFirst();
+            for (Var v : links.getOrDefault(source.var, Set.of())) {
+                Dimensions dst = spaces.get(v.getMethod());
+                Dim d = new Dim(v, source.factor);
+                if (dst.node(v) >= 0 && dst.add(d)) work.addLast(d);
+            }
+        }
+        spaces.values().forEach(d -> d.groups = d.makeGroups());
+    }
+
+    private static void link(Map<Var, Set<Var>> links, Var a, Var b) {
+        if (a.isConst() || b.isConst()) return;
+        links.computeIfAbsent(a, unused -> new LinkedHashSet<>()).add(b);
+        links.computeIfAbsent(b, unused -> new LinkedHashSet<>()).add(a);
     }
 
     int node(Var v) { return node(v, 1); }
