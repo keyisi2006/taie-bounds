@@ -114,6 +114,20 @@ report pointer-stress ContextStress,IntQueue 'k:3'
 report stress-merged ContextStress,IntQueue 'k:0'
 java -ea -cp "build/examples:build/checks:$jar" PointerRegression build/reports
 
+# The 64 receivers have unknown identities and disjoint field lifetimes.
+{
+    echo 'class PathStress { static void stress(PathCell[] cells) {'
+    echo '    if (cells.length < 64) return;'
+    for ((i=0; i<64; i++)); do
+        echo "    PathCell c$i = cells[$i]; c$i.i = 0;"
+        echo "    int[] a$i = new int[1]; a$i[c$i.i] = 1;"
+    done
+    echo '} }'
+} >build/PathStress.java
+javac --release 17 -g -cp build/examples -d build/examples build/PathStress.java
+report paths 'PathCases,PathCell,PathStress' 'k:3'
+java -ea -cp "build/examples:build/checks:$jar" PathRegression build/reports
+
 # Stage 3: bounded bitvector symbolic execution, completeness and isolated JVM replay.
 smt_native="$(dirname "$jar")/smt-native"
 smt_report() {

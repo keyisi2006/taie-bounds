@@ -17,11 +17,13 @@ final class Liveness {
     Liveness(Dimensions plan) {
         var cfg = plan.heap.owner.cfg;
         BitSet pinned = pinned(plan);
+        var paths = plan.heap.paths;
         Map<Stmt, BitSet> live = new HashMap<>();
         var order = new ArrayList<Stmt>();
         for (Stmt s : cfg) {
             BitSet uses = (BitSet) pinned.clone();
             for (var use : s.getUses()) if (use instanceof Var v) include(uses, plan, v);
+            for (Var v : paths.uses.getOrDefault(s, Set.of())) include(uses, plan, v);
             // Transfer.le also reads the numerator at the following comparison.
             var div = plan.divisions.get(s);
             if (div != null) include(uses, plan, div.dividend());
@@ -29,8 +31,8 @@ final class Liveness {
             order.add(s);
         }
 
-        // IN starts at USE plus pinned coordinates. Only ordinary local
-        // assignments kill a value. In particular, x = x + 1 keeps its use of x.
+        // Strong writes and reference rebindings kill the old path. A weak
+        // store may leave it untouched. Copy only the demanded suffixes.
         Collections.reverse(order);
         boolean changed;
         do {
@@ -40,6 +42,12 @@ final class Liveness {
                 for (Stmt succ : cfg.getSuccsOf(s)) out.or(live.get(succ));
                 int def = definition(plan, s);
                 if (def >= 0) out.clear(def);
+                for (var change : paths.updates.getOrDefault(s, List.of())) {
+                    int i = plan.index(change.target());
+                    if (!out.get(i)) continue;
+                    if (!change.weak()) out.clear(i);
+                    if (change.source() != null) include(out, plan, change.source());
+                }
                 out.andNot(live.get(s));
                 if (!out.isEmpty()) {
                     live.get(s).or(out);
@@ -47,6 +55,12 @@ final class Liveness {
                 }
             }
         } while (changed);
+
+        // A future read alone does not justify a path before its first
+        // observation. Intersect backward demand with forward availability.
+        BitSet pathBits = new BitSet();
+        paths.variables().forEach(v -> include(pathBits, plan, v));
+        if (!pathBits.isEmpty()) prunePaths(plan, order, live, pathBits);
 
         Map<BitSet, Layout> layouts = new HashMap<>();
         for (Stmt s : order) {
@@ -64,10 +78,58 @@ final class Liveness {
                 bits = (BitSet) bits.clone();
                 bits.set(def);
             }
+            if (!pathBits.isEmpty()) {
+                // A load, call or store may establish a new path on its way out.
+                BitSet generated = new BitSet();
+                for (Stmt next : cfg.getSuccsOf(s)) generated.or(live.get(next));
+                generated.and(pathBits);
+                generated.andNot(bits);
+                if (!generated.isEmpty()) {
+                    if (bits == live.get(s)) bits = (BitSet) bits.clone();
+                    bits.or(generated);
+                }
+            }
             Layout work = layouts.computeIfAbsent(bits, b -> new Layout(plan, b));
             transfers.put(s, work);
             peak = Math.max(peak, work.size());
             truncated |= bits.cardinality() > Layout.MAX_DIMS;
+        }
+    }
+
+    private static void prunePaths(Dimensions plan, List<Stmt> reverse, Map<Stmt, BitSet> live,
+                                   BitSet pathBits) {
+        var cfg = plan.heap.owner.cfg;
+        var paths = plan.heap.paths;
+        Map<Stmt, BitSet> available = new HashMap<>();
+        for (Stmt s : reverse) available.put(s, new BitSet());
+        BitSet entry = available.get(cfg.getEntry());
+        paths.imports.forEach(v -> include(entry, plan, v));
+        boolean changed;
+        do {
+            changed = false;
+            for (int i = reverse.size() - 1; i >= 0; --i) {
+                Stmt s = reverse.get(i);
+                BitSet out = (BitSet) available.get(s).clone();
+                for (var u : paths.updates.getOrDefault(s, List.of())) {
+                    if (u.source() == null) out.clear(plan.index(u.target()));
+                    else include(out, plan, u.target());
+                }
+                Var read = paths.reads.get(s);
+                if (read != null) include(out, plan, read);
+                for (var arg : paths.arguments.getOrDefault(s, List.of()))
+                    if (arg.output()) include(out, plan, arg.actual());
+                for (Stmt next : cfg.getSuccsOf(s)) {
+                    BitSet in = available.get(next);
+                    int old = in.cardinality();
+                    in.or(out);
+                    if (in.cardinality() != old) changed = true;
+                }
+            }
+        } while (changed);
+        for (Stmt s : reverse) {
+            BitSet inactive = (BitSet) pathBits.clone();
+            inactive.andNot(available.get(s));
+            live.get(s).andNot(inactive);
         }
     }
 

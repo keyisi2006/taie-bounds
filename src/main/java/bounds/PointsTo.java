@@ -70,6 +70,15 @@ final class PointsTo {
             return !loc.summary() && locations.size() == 1 && locations.get(0).equals(loc);
         }
 
+        boolean mayAlias(Access other) {
+            if (field != other.field) return false;
+            return other.locations.isEmpty() || other.locations.stream().anyMatch(this::mayWrite);
+        }
+
+        boolean mustAlias(Access other) {
+            return locations.size() == 1 && strong(locations.get(0)) && other.strong(locations.get(0));
+        }
+
         boolean mayWrite(HeapLoc loc) {
             if (loc.field() != field) return false;
             if (locations.isEmpty() || loc instanceof StaticField) return true;
@@ -137,7 +146,11 @@ final class PointsTo {
         Access access(FieldAccess field, JField declaration) {
             if (field instanceof StaticFieldAccess)
                 return new Access(declaration, List.of(new StaticField(declaration)));
-            Refs base = read(((InstanceFieldAccess) field).getBase());
+            return access(((InstanceFieldAccess) field).getBase(), declaration);
+        }
+
+        Access access(Var var, JField declaration) {
+            Refs base = read(var);
             List<HeapLoc> locations = new ArrayList<>();
             if (!base.unknown()) {
                 for (Obj obj : base.objects) {

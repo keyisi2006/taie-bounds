@@ -22,6 +22,7 @@ final class Transfer {
             if (result != null) return call.getResult() == null ? in : in.assign(call.getResult(), result);
         }
         if (heap.enabled) {
+            if (!(stmt instanceof StoreField)) in = heap.paths.apply(stmt, in);
             if (stmt instanceof New n && n.getRValue() instanceof NewInstance) return heap.allocate(n, in);
             if (stmt instanceof StoreField store) return heap.store(store, in);
             if (stmt instanceof LoadField load) return heap.load(load, in);

@@ -21,6 +21,7 @@ import static bounds.PointsTo.*;
  * All identities here are stage-1 locations, shared across call boundaries. */
 final class HeapPlan {
     final Instance owner;
+    final AccessPaths paths = new AccessPaths();
     final boolean enabled;
     final Set<Var> locals = new LinkedHashSet<>();
     final Map<HeapLoc, Var> cells = new LinkedHashMap<>();
@@ -47,9 +48,14 @@ final class HeapPlan {
         }
         Set<Var> untrackedGuards = opaqueGuardResults();
         for (Stmt s : ir) {
-            if (s instanceof StoreField store && owner.accesses.containsKey(store)) stores.add(store);
+            if (s instanceof StoreField store && owner.accesses.containsKey(store)) {
+                stores.add(store);
+                // Even a write with no known object can define a live access path.
+                if (enabled && !store.isStatic() && !precise(owner.accesses.get(store)))
+                    require(store.getRValue());
+            }
+            if (s.getDef().orElse(null) instanceof Var v && ir.isThisOrParam(v)) reassigned.add(v);
             if (s.getDef().orElse(null) instanceof Var v && numeric(v)) {
-                if (ir.isThisOrParam(v)) reassigned.add(v);
                 // Known calls get their inputs below. An opaque result is
                 // unconstrained, even when a later access needs its value.
                 if (!(s instanceof Invoke)) {
@@ -143,6 +149,10 @@ final class HeapPlan {
             if (access.locations().isEmpty() || access.locations().stream().anyMatch(HeapLoc::summary)) return false;
         }
         return true;
+    }
+
+    boolean precise(Access access) {
+        return shareReceiver || access.locations().size() == 1 && !access.locations().get(0).summary();
     }
 
     boolean carries(Target edge, HeapLoc loc) {
@@ -264,6 +274,10 @@ final class HeapPlan {
         return plans;
     }
 
+    boolean invalidatedByUnknown(Var v) {
+        return cells.containsValue(v) || paths.mutable.contains(v);
+    }
+
     Octagon allocate(New site, Octagon in) {
         Octagon out = in;
         for (var e : cells.entrySet()) {
@@ -279,6 +293,12 @@ final class HeapPlan {
     }
 
     Octagon load(LoadField load, Octagon in) {
+        Octagon out = readHeap(load, in);
+        Var path = paths.reads.get(load);
+        return path == null ? out : out.equate(load.getLValue(), path);
+    }
+
+    private Octagon readHeap(LoadField load, Octagon in) {
         Var dest = load.getLValue();
         Integer length = owner.model.arrays.length(load);
         if (length != null) return in.assign(dest, new Octagon.Range(length, length));
@@ -302,7 +322,7 @@ final class HeapPlan {
         Access access = owner.accesses.get(store);
         if (access == null) return store.getFieldRef().resolveNullable() == null ? in.havoc() : in;
         Var rhs = store.getRValue();
-        Octagon out = in;
+        Octagon out = paths.apply(store, in);
         boolean updatedReceiver = false;
         for (var e : cells.entrySet()) {
             var loc = e.getKey();

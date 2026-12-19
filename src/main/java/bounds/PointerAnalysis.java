@@ -4,6 +4,7 @@ import pascal.taie.World;
 import pascal.taie.analysis.graph.cfg.CFG;
 import pascal.taie.ir.exp.*;
 import pascal.taie.ir.stmt.*;
+import pascal.taie.language.classes.JField;
 import pascal.taie.language.classes.JMethod;
 import pascal.taie.language.type.ArrayType;
 import pascal.taie.language.type.ClassType;
@@ -91,6 +92,13 @@ final class PointerAnalysis {
         this.graph = graph;
         this.k = k;
         this.limit = limit;
+    }
+
+    // Consult the final flow-sensitive reference state only during planning.
+    // Numeric frames retain the resulting alias decisions, not all these states.
+    Access accessAt(Instance owner, Stmt site, Var base, JField field) {
+        State state = inStates.get(new Node(owner, site));
+        return state == null ? new Access(field, List.of()) : state.access(base, field);
     }
 
     Collection<Instance> solve() {

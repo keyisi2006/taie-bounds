@@ -80,12 +80,19 @@ final class Dimensions {
         for (Var v : heap.locals) add(new Dim(v, 1));
         // Only the locations selected for this clone are materialized.
         for (Var v : heap.cells.values()) add(new Dim(v, 1));
-        int id = ir.getVars().size() + heap.cells.size();
+        var paths = heap.paths;
+        for (Var v : paths.variables()) add(new Dim(v, 1));
+        int id = ir.getVars().size() + heap.cells.size() + paths.variables().size();
         if (inter) {
             for (Var p : ir.getParams()) {
                 if (index(p) < 0 || !heap.reassigned.contains(p)) continue;
                 Var frozen = new Var(ir.getMethod(), "@in_" + p.getIndex(), p.getType(), id++);
                 snapshots.put(p, frozen);
+                add(new Dim(frozen, 1));
+            }
+            for (Var v : paths.snapshots) {
+                Var frozen = new Var(ir.getMethod(), "@in_" + v.getIndex(), v.getType(), id++);
+                snapshots.put(v, frozen);
                 add(new Dim(frozen, 1));
             }
             for (var entry : heap.cells.entrySet()) {

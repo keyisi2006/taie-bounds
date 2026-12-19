@@ -222,10 +222,20 @@ final class Octagon {
         if (!space.plan.heap.enabled) return this;
         Octagon out = copy();
         out.opaqueWrites = true;
-        var fields = space.plan.heap.cells.values();
-        for (int i = 0; i < n; i++) if (fields.contains(space.dim(i).var())) {
+        for (int i = 0; i < n; i++) if (space.plan.heap.invalidatedByUnknown(space.dim(i).var())) {
             for (int j = 0; j < n; j++) if (i != j) out.d[i * n + j] = out.d[j * n + i] = INF;
         }
+        return out.close();
+    }
+
+    /** A load observes both the selected heap cell(s) and the current path.
+     * Intersect their facts without overwriting either source on a repeated read. */
+    Octagon equate(Var x, Var y) {
+        int i = space.node(x), j = space.node(y);
+        if (i < 0 || j < 0 || (bound(i, j) <= 0 && bound(j, i) <= 0)) return this;
+        Octagon out = copy();
+        out.constrain(i, j, 0);
+        out.constrain(j, i, 0);
         return out.close();
     }
 
@@ -336,7 +346,7 @@ final class Octagon {
         int size = n;
         for (int i = 0; i < n; i += 2) {
             Var v = space.dim(i).var();
-            boolean changed = writes.contains(v) || unknownEffects && space.plan.heap.cells.containsValue(v);
+            boolean changed = writes.contains(v) || unknownEffects && space.plan.heap.invalidatedByUnknown(v);
             post[i] = changed ? size : i;
             post[i ^ 1] = post[i] ^ 1;
             if (changed) size += 2;

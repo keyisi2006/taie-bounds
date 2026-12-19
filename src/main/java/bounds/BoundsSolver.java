@@ -158,8 +158,9 @@ final class BoundsSolver {
         }
 
         var model = new JavaModel(cfgs.values(), compilerClasspath);
-        var owners = new PointerAnalysis(cfgs, graph, k, maxContexts, model).solve();
-        var plans = HeapPlan.select(owners, graph != null, trackFields);
+        var pointers = new PointerAnalysis(cfgs, graph, k, maxContexts, model);
+        var plans = HeapPlan.select(pointers.solve(), graph != null, trackFields);
+        if (trackFields) AccessPaths.plan(plans, pointers);
         plans.forEach((owner, plan) -> spaces.put(owner, new Dimensions(plan, mode, graph != null)));
         if (graph != null) Dimensions.connect(spaces);
     }

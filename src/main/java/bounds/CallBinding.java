@@ -29,6 +29,18 @@ final class CallBinding {
             inputs.add(new Binding(actual, formal));
             beforeCall.add(new Binding(callee.snapshots.getOrDefault(formal, formal), actual));
         }
+        var paths = caller.heap.paths;
+        writes.addAll(paths.clobbers.getOrDefault(site, Set.of()));
+        for (var update : paths.updates.getOrDefault(site, List.of())) writes.add(update.target());
+        for (var binding : paths.arguments.getOrDefault(site, List.of())) {
+            if (binding.callee() != edge.owner()) continue;
+            Var arg = binding.actual(), field = binding.formal();
+            inputs.add(new Binding(arg, field));
+            if (binding.output()) {
+                beforeCall.add(new Binding(callee.snapshots.get(field), arg));
+                afterCall.add(new Binding(field, arg));
+            }
+        }
         caller.heap.cells.forEach((loc, local) -> {
             if (!callee.heap.carries(edge, loc)) return;
             if (callee.heap.writes.contains(loc)) writes.add(local);
