@@ -19,6 +19,20 @@ report() {
         -a "bounds=$options;smt:false" --output "build/reports/$name.tsv" > "build/reports/$name.log"
     grep '^bounds ' "build/reports/$name.log"
 }
+report java-cases 'JavaCases,JavaCases$Color,JavaCases$1,JavaCases$Other' 'entry:all'
+# An enum from the default compiler classpath is absent from the target classes.
+cat >build/EnumCli.java <<'EOF'
+import pascal.taie.ir.exp.ArithmeticExp.Op;
+public class EnumCli {
+    public static void main(String[] args) {
+        int[] counts = new int[Op.values().length];
+        counts[Op.ADD.ordinal()] = 1;
+    }
+}
+EOF
+./jbounds build/EnumCli.java --no-smt --no-terminal --tsv build/reports/enum-cli.tsv
+java -ea -DjavaCases.size=1 -DjavaCases.big=false -cp "build/examples:build/checks:$jar" JavaRegression build/reports
+
 cases=$2
 for k in 0 1 2 3; do
     report "inter-k$k" "$cases" "k:$k"
@@ -27,9 +41,39 @@ report inter-off "$cases" 'inter:false'
 report inter-cap "$cases" 'max-contexts:1'
 report inter-closed "$cases" 'closed-world:true'
 report inter-open InterCases 'k:3'
+# More than 48 distinct indices in one method, with disjoint lifetimes.
+{
+    echo 'class LocalStress { static void sequential(int[] a) {'
+    echo '    if (a.length == 0) return;'
+    for ((i=1; i<=64; i++)); do
+        echo "    int idx$i = a.length - 1; a[idx$i] = $i;"
+    done
+    echo '    a[0] = 0;'
+    echo '} }'
+} >build/LocalStress.java
+javac --release 17 -g -d build/examples build/LocalStress.java
+report pruning PruneCases,PruneReader,LocalStress 'k:3'
 report entry-auto EntryCases 'entry:auto'
 report entry-all EntryCases 'entry:all'
 report entry-other EntryCases 'entry:EntryCases.other'
+report entry-multi EntryCases 'entry:EntryCases.main,EntryCases.other,EntryCases.main'
+./jbounds examples/EntryCases.java -e EntryCases.main --entry EntryCases.other --no-smt \
+    --no-terminal --tsv build/reports/entry-repeat.tsv
+cmp build/reports/entry-multi.tsv build/reports/entry-repeat.tsv
+if ./jbounds examples/EntryCases.java --entry EntryCases.main,EntryCases.typo --no-smt \
+        >build/reports/entry-error.log 2>&1; then
+    echo 'Accepted a missing entry' >&2
+    exit 1
+fi
+grep -q 'No application entry for EntryCases.typo' build/reports/entry-error.log
+# Re-render an older report in which missing contexts were marked UNREACHABLE.
+sed 's/NOT_COVERED/UNREACHABLE/g' build/reports/entry-other.tsv >build/reports/legacy.tsv
+./jbounds view build/reports/legacy.tsv --all --terminal --color never \
+    --html build/reports/legacy.html >build/reports/legacy.txt
+grep -q '1 UNREACHABLE.*1 NOT_COVERED' build/reports/legacy.txt
+grep -q '\[NOT_COVERED\] EntryCases.write' build/reports/legacy.txt
+grep -q '"notCovered":1' build/reports/legacy.html
+grep -q '"unreachable":1' build/reports/legacy.html
 java -ea -cp "build/examples:build/checks:$jar" InterRegression build/reports
 
 fields=$3

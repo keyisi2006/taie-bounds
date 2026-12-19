@@ -40,7 +40,7 @@ public final class BoundsCli {
         List<String> extraCp = new ArrayList<>();
         String mainClass = null;
         String inputClasses = null;
-        String entry = "auto";
+        List<String> entries = new ArrayList<>();
         String mode = "full";
         boolean inter = true;
         boolean fields = true;
@@ -67,7 +67,14 @@ public final class BoundsCli {
             switch (arg) {
                 case "-h", "--help" -> { printHelp(); return; }
                 case "-m", "--main" -> mainClass = requireArg(args, ++i, arg);
-                case "-e", "--entry" -> entry = requireArg(args, ++i, arg);
+                case "-e", "--entry" -> {
+                    String value = requireArg(args, ++i, arg).strip();
+                    if (value.isEmpty() || value.contains(";") || value.lines().count() > 1) {
+                        System.err.println("jbounds: expected a non-empty --entry value");
+                        System.exit(2);
+                    }
+                    entries.add(value);
+                }
                 case "--classes" -> inputClasses = requireArg(args, ++i, arg);
                 case "-o", "--html" -> htmlOut = Path.of(requireArg(args, ++i, arg));
                 case "--tsv" -> tsvOut = Path.of(requireArg(args, ++i, arg));
@@ -159,9 +166,10 @@ public final class BoundsCli {
                     "mode:" + mode,
                     "inter:" + inter,
                     "fields:" + fields,
+                    "compiler-classpath:" + (!javaFiles.isEmpty() && classDirs.size() == 1 && extraCp.isEmpty()),
                     "k:" + k,
                     "closed-world:" + closedWorld,
-                    "entry:" + entry,
+                    "entry:" + (entries.isEmpty() ? "auto" : String.join(",", entries)),
                     "max-contexts:" + maxContexts,
                     "smt:" + smt,
                     "smt-loops:" + smtLoops,
@@ -348,7 +356,8 @@ public final class BoundsCli {
 
                 Analysis options:
                   -m, --main <Class>       Main entry class (e.g. Main or pkg.Main)
-                  -e, --entry <spec>       Entry selection: auto (default), all, or Class.method
+                  -e, --entry <spec>       auto (default), all, or Class.method[,Class.method...]
+                                           Repeat -e to combine explicit entries (all overloads)
                   --classes <C1,C2,...>    Analyze only specific classes from the given classpath
                   --cp <classpath>         Additional dependency classpath for compilation & analysis
                   --sources <dirs>         Source directories for snippets when analyzing compiled classes
@@ -369,7 +378,7 @@ public final class BoundsCli {
                   -o, --html <file>        Write single-file interactive HTML report
                   --tsv <file>             Keep raw TSV triplet (.tsv, .contexts.tsv, .witnesses.tsv)
                   --title <text>           Custom report title
-                  --all                    Also list SAFE and UNREACHABLE accesses in terminal output
+                  --all                    Also list SAFE, UNREACHABLE and NOT_COVERED accesses
                   --no-terminal            Skip terminal summary (useful with -o / --tsv)
                   --color <mode>           ANSI color: auto (default), always, never
                   --fail-on-unsafe         Exit with status 1 if any UNSAFE access is found

@@ -71,8 +71,9 @@ final class ReportModel {
             return switch (status) {
                 case "UNSAFE" -> 0;
                 case "UNKNOWN" -> 1;
-                case "SAFE" -> 2;
-                default -> 3;
+                case "NOT_COVERED" -> 2;
+                case "SAFE" -> 3;
+                default -> 4;
             };
         }
 
@@ -83,7 +84,7 @@ final class ReportModel {
         }
     }
 
-    record Stats(int total, int unsafe, int unknown, int safe, int unreachable,
+    record Stats(int total, int unsafe, int unknown, int safe, int unreachable, int notCovered,
                  int safeStage2, int safeStage3, int smtTargets,
                  int witnessCount, int verifiedWitnesses, int skippedWitnesses) {}
 
@@ -107,7 +108,7 @@ final class ReportModel {
         for (var entry : suiteReports.entrySet()) {
             loadSuite(entry.getKey(), entry.getValue(), sources, all);
         }
-        // Severity-first ordering: UNSAFE -> UNKNOWN -> SAFE -> UNREACHABLE.
+        // Severity-first ordering: UNSAFE -> UNKNOWN -> NOT_COVERED -> SAFE -> UNREACHABLE.
         all.sort(Comparator.comparingInt(Finding::severityRank)
                 .thenComparing(Finding::suite)
                 .thenComparing(f -> f.method.className)
@@ -169,6 +170,8 @@ final class ReportModel {
             String relUpper = cols[8];
             int dims = Integer.parseInt(cols[9]);
             String note = cols[10];
+            // Older reports used UNREACHABLE for methods without a context.
+            if (status.equals("UNREACHABLE") && note.equals("no-context")) status = "NOT_COVERED";
             String siteKey = cols[0] + "#" + cols[2];
             var ctxs = List.copyOf(contextsBySite.getOrDefault(siteKey, List.of()));
             var ws = List.copyOf(witnessesBySite.getOrDefault(siteKey, List.of()));
@@ -221,7 +224,7 @@ final class ReportModel {
     }
 
     private static Stats computeStats(List<Finding> findings) {
-        int unsafe = 0, unknown = 0, safe = 0, unreachable = 0;
+        int unsafe = 0, unknown = 0, safe = 0, unreachable = 0, notCovered = 0;
         int safeS2 = 0, safeS3 = 0, smtTargets = 0;
         int witnesses = 0, verified = 0, skipped = 0;
         for (var f : findings) {
@@ -233,7 +236,9 @@ final class ReportModel {
                     if (f.stage.equals("STAGE3")) safeS3++;
                     else safeS2++;
                 }
-                default -> unreachable++;
+                case "UNREACHABLE" -> unreachable++;
+                case "NOT_COVERED" -> notCovered++;
+                default -> throw new IllegalArgumentException("Unknown bounds status " + f.status);
             }
             if (f.note.contains("smt-")) smtTargets++;
             for (var w : f.witnesses) {
@@ -242,12 +247,12 @@ final class ReportModel {
                 else if (w.verification.startsWith("SKIPPED:")) skipped++;
             }
         }
-        return new Stats(findings.size(), unsafe, unknown, safe, unreachable,
+        return new Stats(findings.size(), unsafe, unknown, safe, unreachable, notCovered,
                 safeS2, safeS3, smtTargets, witnesses, verified, skipped);
     }
 
     private static String classifyStage(String status, String note) {
-        if (status.equals("UNREACHABLE")) return "STAGE2";
+        if (status.equals("NOT_COVERED")) return "NONE";
         if (note.contains("smt-")) return "STAGE3";
         return "STAGE2";
     }
@@ -288,7 +293,7 @@ final class ReportModel {
         if (note.contains("smt-unavailable")) return "未加载到 JavaSMT / Z3 原生库";
         if (note.contains("dimension-cap")) return "达到单上下文 Octagon 最大维度上限 (48)";
         if (note.contains("intra-fallback")) return "过程间预算超限，已保守回退单方法分析 (" + note + ")";
-        if (note.equals("no-context")) return "在当前入口与调用模型下未被任何调用到达";
+        if (note.equals("no-context")) return "所属方法没有分析上下文，请检查入口和回调是否完整";
         return note;
     }
 
@@ -305,7 +310,8 @@ final class ReportModel {
             case "SAFE" -> note.contains("smt-unsat")
                     ? "Stage 3 完备 BV32 符号枚举证明安全 (UNSAT)"
                     : "Stage 2 证明 " + formatBounds(lower, relUpper);
-            default -> note.equals("no-context") ? "当前入口模型下无可达调用上下文" : "当前入口模型下该路径不可达";
+            case "NOT_COVERED" -> "所属方法没有分析上下文，无法判断该访问是否可达或安全";
+            default -> "已分析所属方法，但所有已分析的上下文都无法到达该语句";
         };
     }
 

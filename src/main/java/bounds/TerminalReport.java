@@ -9,7 +9,7 @@ import static bounds.ReportModel.*;
 /**
  * Human-focused terminal summary. Emphasizes UNSAFE (red) and UNKNOWN
  * warnings (yellow) with source snippets and Java repro code, while keeping
- * SAFE / UNREACHABLE concise unless --all is requested.
+ * SAFE / UNREACHABLE / NOT_COVERED concise unless --all is requested.
  */
 final class TerminalReport {
     private static final String RESET = "\u001B[0m";
@@ -47,7 +47,8 @@ final class TerminalReport {
                 + countPill(s.unsafe(), "UNSAFE", s.unsafe() > 0 ? BRIGHT_RED + BOLD : GRAY) + "  "
                 + countPill(s.unknown(), "UNKNOWN", s.unknown() > 0 ? BRIGHT_YELLOW + BOLD : GRAY) + "  "
                 + countPill(s.safe(), "SAFE", GREEN) + "  "
-                + countPill(s.unreachable(), "UNREACHABLE", GRAY));
+                + countPill(s.unreachable(), "UNREACHABLE", GRAY) + "  "
+                + countPill(s.notCovered(), "NOT_COVERED", s.notCovered() > 0 ? CYAN : GRAY));
         StringBuilder stageLine = new StringBuilder("  ");
         stageLine.append(paint(DIM, "Stage 2 (Octagon): "))
                 .append(paint(GREEN, s.safeStage2() + " SAFE"));
@@ -90,7 +91,16 @@ final class TerminalReport {
             }
         }
 
-        if (unsafes.isEmpty() && unknowns.isEmpty()) {
+        if (s.notCovered() > 0) {
+            out.println();
+            out.println(paint(CYAN + BOLD, "◌ NOT_COVERED (" + s.notCovered() + ")"));
+            out.println("  No analysis context for these methods. Check --entry and framework callbacks.");
+            if (showAll) {
+                for (var f : model.findings) if (f.status().equals("NOT_COVERED"))
+                    out.println("  " + paint(CYAN, "[NOT_COVERED] " + f.method().shortName() + ":" + f.line())
+                            + paint(GRAY, "  — " + f.summaryText()));
+            }
+        } else if (unsafes.isEmpty() && unknowns.isEmpty() && !safes.isEmpty()) {
             out.println();
             out.println("  " + paint(GREEN + BOLD, "✓ All reachable array accesses were proven SAFE."));
         }
@@ -221,8 +231,8 @@ final class TerminalReport {
                 out.println("  " + paint(GRAY, "[UNREACH] " + f.method().shortName() + ":" + f.line()
                         + "  — " + f.summaryText()));
             }
-        } else if (!safes.isEmpty()) {
-            out.println("  " + paint(GRAY, "Pass --all to list all SAFE and UNREACHABLE accesses."));
+        } else {
+            out.println("  " + paint(GRAY, "Pass --all to list SAFE, UNREACHABLE and NOT_COVERED accesses."));
         }
     }
 
@@ -233,24 +243,19 @@ final class TerminalReport {
 
     private String progressBar(Stats s, int width) {
         if (s.total() == 0) return "[" + " ".repeat(width) + "]";
-        int r = Math.round(width * (float) s.unsafe() / s.total());
-        int y = Math.round(width * (float) s.unknown() / s.total());
-        int g = Math.round(width * (float) s.safe() / s.total());
-        if (s.unsafe() > 0 && r == 0) r = 1;
-        if (s.unknown() > 0 && y == 0) y = 1;
-        if (s.safe() > 0 && g == 0) g = 1;
-        int u = Math.max(0, width - r - y - g);
-        while (r + y + g + u > width) {
-            if (g > 1) g--;
-            else if (r > 1) r--;
-            else if (y > 1) y--;
-            else break;
-        }
+        // Reserve one cell for each nonempty category, then apportion the rest.
+        int units = width - Integer.signum(s.unsafe()) - Integer.signum(s.unknown())
+                - Integer.signum(s.safe()) - Integer.signum(s.unreachable()) - Integer.signum(s.notCovered());
+        int r = Math.round(units * (float) s.unsafe() / s.total());
+        int y = Math.round(units * (float) (s.unsafe() + s.unknown()) / s.total());
+        int g = Math.round(units * (float) (s.unsafe() + s.unknown() + s.safe()) / s.total());
+        int u = Math.round(units * (float) (s.total() - s.notCovered()) / s.total());
         return paint(GRAY, "[")
-                + paint(RED, "█".repeat(r))
-                + paint(YELLOW, "█".repeat(y))
-                + paint(GREEN, "█".repeat(g))
-                + paint(GRAY, "░".repeat(u))
+                + paint(RED, "█".repeat(r + Integer.signum(s.unsafe())))
+                + paint(YELLOW, "█".repeat(y - r + Integer.signum(s.unknown())))
+                + paint(GREEN, "█".repeat(g - y + Integer.signum(s.safe())))
+                + paint(GRAY, "░".repeat(u - g + Integer.signum(s.unreachable())))
+                + paint(CYAN, "▒".repeat(units - u + Integer.signum(s.notCovered())))
                 + paint(GRAY, "]");
     }
 

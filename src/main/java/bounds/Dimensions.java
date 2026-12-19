@@ -11,27 +11,22 @@ import java.util.*;
 
 import static bounds.PointerAnalysis.Instance;
 
-/** The same signed coordinates and reduction groups are shared by one context's facts. */
+/** Candidate coordinates for one method context, before liveness and per-point limits. */
 final class Dimensions {
     enum Mode { INTERVAL, OCTAGON, SCALES, NO_STRIDE, FULL }
 
     record Dim(Var var, int factor) {}
     record Division(Var dividend, int divisor, Var result) {}
-    record Cell(int row, int col, int factor) {}
-    private record Direction(int x, int a, int y, int b) {}
 
-    // Caps limit matrix size and leave ample room in long for signed bounds and path sums.
+    // Leave room in long for signed bounds and path sums.
     static final int MAX_FACTOR = 4096;
-    private static final int MAX_DIMS = 48;
     final Mode mode;
     final List<Dim> dims = new ArrayList<>();
-    List<List<Cell>> groups;
     final Map<Var, Var> snapshots = new LinkedHashMap<>();
     final HeapPlan heap;
     final Map<If, Division> divisions = new HashMap<>();
     final Set<Stmt> headers = new HashSet<>();
-    boolean truncated;
-    private final Map<Dim, Integer> nodes = new HashMap<>();
+    private final Map<Dim, Integer> indices = new HashMap<>();
 
     static boolean integer(Var v) {
         return v.getType() instanceof PrimitiveType t && t.asInt();
@@ -88,7 +83,7 @@ final class Dimensions {
         int id = ir.getVars().size() + heap.cells.size();
         if (inter) {
             for (Var p : ir.getParams()) {
-                if (node(p) < 0 || !heap.reassigned.contains(p)) continue;
+                if (index(p) < 0 || !heap.reassigned.contains(p)) continue;
                 Var frozen = new Var(ir.getMethod(), "@in_" + p.getIndex(), p.getType(), id++);
                 snapshots.put(p, frozen);
                 add(new Dim(frozen, 1));
@@ -96,7 +91,7 @@ final class Dimensions {
             for (var entry : heap.cells.entrySet()) {
                 var key = entry.getKey();
                 Var v = entry.getValue();
-                if (!snapshots.containsKey(v) && heap.owner.input(key) && heap.writes.contains(key) && node(v) >= 0) {
+                if (!snapshots.containsKey(v) && heap.owner.input(key) && heap.writes.contains(key) && index(v) >= 0) {
                     Var frozen = new Var(ir.getMethod(), "@in_" + v.getIndex(), v.getType(), id++);
                     snapshots.put(v, frozen);
                     add(new Dim(frozen, 1));
@@ -105,10 +100,9 @@ final class Dimensions {
         }
         if (mode != Mode.INTERVAL && mode != Mode.OCTAGON) {
             for (Dim d : extra) {
-                if (d.factor > 1 && d.factor <= MAX_FACTOR && node(d.var) >= 0) add(d);
+                if (d.factor > 1 && d.factor <= MAX_FACTOR && index(d.var) >= 0) add(d);
             }
         }
-        if (!inter) groups = makeGroups();
     }
 
     private static void addProduct(Set<Dim> extra, Var x, Var y) {
@@ -157,12 +151,7 @@ final class Dimensions {
     }
 
     private boolean add(Dim d) {
-        if (nodes.containsKey(d)) return false;
-        if (dims.size() >= MAX_DIMS) {
-            truncated = true;
-            return false;
-        }
-        nodes.put(d, dims.size() * 2);
+        if (indices.putIfAbsent(d, dims.size()) != null) return false;
         dims.add(d);
         return true;
     }
@@ -173,10 +162,7 @@ final class Dimensions {
     private record Scale(Coordinate coordinate, int factor) {}
 
     static void connect(Map<Instance, Dimensions> spaces) {
-        if (spaces.values().stream().noneMatch(Dimensions::scaled)) {
-            spaces.values().forEach(d -> d.groups = List.of());
-            return;
-        }
+        if (spaces.values().stream().noneMatch(Dimensions::scaled)) return;
         Map<Coordinate, Set<Coordinate>> links = new HashMap<>();
         Deque<Scale> work = new ArrayDeque<>();
         for (var entry : spaces.entrySet()) {
@@ -225,28 +211,19 @@ final class Dimensions {
                     work.addLast(new Scale(dst, source.factor));
             }
         }
-        spaces.values().forEach(d -> d.groups = d.makeGroups());
     }
 
     private void link(Map<Coordinate, Set<Coordinate>> links, Var a, Dimensions other, Var b) {
-        if (a == null || b == null || node(a) < 0 || other.node(b) < 0) return;
+        if (a == null || b == null || index(a) < 0 || other.index(b) < 0) return;
         var x = new Coordinate(this, a);
         var y = new Coordinate(other, b);
         links.computeIfAbsent(x, unused -> new LinkedHashSet<>()).add(y);
         links.computeIfAbsent(y, unused -> new LinkedHashSet<>()).add(x);
     }
 
-    int node(Var v) { return node(v, 1); }
+    int index(Var v) { return indices.getOrDefault(new Dim(v, 1), -1); }
 
-    int node(Var v, int factor) {
-        return nodes.getOrDefault(new Dim(v, factor), -1);
-    }
-
-    Dim dim(int node) { return dims.get(node / 2); }
-
-    int coefficient(int i) { return (i & 1) == 0 ? dim(i).factor : -dim(i).factor; }
-
-    private static int gcd(int a, int b) {
+    static int gcd(int a, int b) {
         while (b != 0) {
             int rem = a % b;
             a = b;
@@ -257,29 +234,5 @@ final class Dimensions {
 
     private boolean scaled() {
         return dims.stream().anyMatch(d -> d.factor > 1);
-    }
-
-    private List<List<Cell>> makeGroups() {
-        if (!scaled()) return List.of();
-        Map<Direction, List<Cell>> buckets = new LinkedHashMap<>();
-        for (int i = 0; i < 2 * dims.size(); i++) for (int j = 0; j < 2 * dims.size(); j++) {
-            if (i == j || (mode == Mode.SCALES && j != (i ^ 1))) continue;
-            int x = dim(i).var.getIndex(), y = dim(j).var.getIndex();
-            int a = coefficient(i), b = -coefficient(j);
-            if (x == y) {
-                a += b;
-                b = 0;
-                y = -1;
-            } else if (x > y) {
-                // Coherence supplies the same bound at [bar(j)][bar(i)].
-                continue;
-            }
-            int g = gcd(Math.abs(a), Math.abs(b));
-            if (g == 0) continue;
-            Direction key = new Direction(x, a / g, y, b / g);
-            buckets.computeIfAbsent(key, ignored -> new ArrayList<>()).add(new Cell(i, j, g));
-        }
-        return buckets.values().stream()
-                .filter(cells -> cells.stream().anyMatch(c -> c.factor != cells.get(0).factor)).toList();
     }
 }

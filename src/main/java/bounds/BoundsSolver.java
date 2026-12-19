@@ -78,6 +78,7 @@ final class BoundsSolver {
         final Body body;
         final Instance instance;
         final Dimensions dims;
+        final Liveness live;
         final Transfer transfer;
         Octagon initial;
         final Map<Stmt, Slot> in = new HashMap<>();
@@ -92,6 +93,7 @@ final class BoundsSolver {
             this.body = body;
             this.instance = instance;
             this.dims = dims;
+            live = new Liveness(dims);
             transfer = new Transfer(dims);
             remaining = 200 * (body.cfg.getIR().getStmts().size() + 1);
         }
@@ -104,7 +106,7 @@ final class BoundsSolver {
 
         Octagon initial() {
             if (initial == null) {
-                initial = Octagon.top(dims);
+                initial = Octagon.top(live.input(body.cfg.getEntry()));
                 for (var e : dims.snapshots.entrySet()) {
                     var p = e.getKey();
                     initial = initial.assign(e.getValue(), initial.range(p), p, 1, 0);
@@ -140,6 +142,11 @@ final class BoundsSolver {
 
     BoundsSolver(List<JMethod> methods, Dimensions.Mode mode, CallGraph graph, int k,
                  int maxContexts, boolean trackFields) {
+        this(methods, mode, graph, k, maxContexts, trackFields, false);
+    }
+
+    BoundsSolver(List<JMethod> methods, Dimensions.Mode mode, CallGraph graph, int k,
+                 int maxContexts, boolean trackFields, boolean compilerClasspath) {
         this.graph = graph;
         this.k = k;
         Map<JMethod, CFG<Stmt>> cfgs = new LinkedHashMap<>();
@@ -150,7 +157,8 @@ final class BoundsSolver {
             bodies.put(m, new Body(cfg, graph));
         }
 
-        var owners = new PointerAnalysis(cfgs, graph, k, maxContexts).solve();
+        var model = new JavaModel(cfgs.values(), compilerClasspath);
+        var owners = new PointerAnalysis(cfgs, graph, k, maxContexts, model).solve();
         var plans = HeapPlan.select(owners, graph != null, trackFields);
         plans.forEach((owner, plan) -> spaces.put(owner, new Dimensions(plan, mode, graph != null)));
         if (graph != null) Dimensions.connect(spaces);
@@ -160,11 +168,9 @@ final class BoundsSolver {
         Frame f = active.get(instance);
         if (f == null) {
             Body body = bodies.get(instance.cfg.getIR().getMethod());
-            var dims = spaces.get(instance);
-            long n = 2L * dims.dims.size();
-            long cost = n * n * (body.cfg.getIR().getStmts().size() + 1);
+            f = new Frame(body, instance, spaces.get(instance));
+            long cost = f.live.cells;
             if (cost > 12_000_000L || (cells += cost) > 24_000_000L) throw new Budget("matrix-budget");
-            f = new Frame(body, instance, dims);
             active.put(instance, f);
             body.frames.add(f);
             frames.add(f);
@@ -209,9 +215,9 @@ final class BoundsSolver {
         for (Frame f : frames) narrow(f);
         for (int i = frames.size() - 1; i >= 0; i--) narrow(frames.get(i));
         if (graph != null) {
-            var sizes = frames.stream().mapToInt(f -> f.dims.dims.size()).summaryStatistics();
+            var sizes = frames.stream().mapToInt(f -> f.live.peak).summaryStatistics();
             System.out.printf(Locale.ROOT, "Interprocedural k=%d: %d roots, %d pointer contexts, "
-                    + "%d numeric contexts, %.2f mean / %d max dimensions, %d estimated DBM cells%n",
+                    + "%d numeric contexts, %.2f mean / %d max peak dimensions, %d estimated DBM cells%n",
                     k, graph.roots.size(), spaces.size(), frames.size(), sizes.getAverage(),
                     frames.isEmpty() ? 0 : sizes.getMax(), cells);
         }
@@ -234,7 +240,8 @@ final class BoundsSolver {
         if (first && entry) {
             // Normal CFGs omit exceptional edges. Seed handlers independently of
             // the normal predecessor facts, including after a nonreturning call.
-            for (Stmt handler : f.body.handlers) offer(f, handler, Octagon.top(f.dims).havoc());
+            for (Stmt handler : f.body.handlers)
+                offer(f, handler, Octagon.top(f.live.input(handler)).havoc());
         }
     }
 
@@ -257,7 +264,14 @@ final class BoundsSolver {
         Stmt s = body.callBefore.getOrDefault(edge.source(), edge.source());
         Octagon before = caller.at(s);
         if (before == null) return null;
-        if (graph == null || !(s instanceof Invoke call))
+        // A folded call/if consumes the result in the call's work layout.
+        // Project only after branch refinement, before updating the target slot.
+        Octagon out = transfer(caller, s, edge, before.relayout(caller.live.transfer(s)));
+        return out == null ? null : out.relayout(caller.live.input(edge.target()));
+    }
+
+    private Octagon transfer(Frame caller, Stmt s, CFGEdge<Stmt> edge, Octagon before) {
+        if (graph == null || !(s instanceof Invoke call) || caller.instance.model.enumResult(call) != null)
             return caller.transfer.edge(edge, caller.transfer.statement(s, before));
 
         // An unknown target can return normally with any value. A known target
@@ -305,7 +319,7 @@ final class BoundsSolver {
         List<Detail> details = new ArrayList<>();
         for (Body body : bodies.values()) {
             String note = reason != null ? reason : body.frames.isEmpty() ? "no-context"
-                    : body.frames.stream().anyMatch(f -> f.dims.truncated) ? "dimension-cap" : "-";
+                    : body.frames.stream().anyMatch(f -> f.live.truncated) ? "dimension-cap" : "-";
             for (Stmt s : body.cfg.getIR()) {
                 ArrayAccess a = Dimensions.access(s);
                 if (a == null) continue;
@@ -317,8 +331,8 @@ final class BoundsSolver {
                     Octagon fact = f.at(s);
                     long min = fact == null ? Long.MAX_VALUE : fact.range(a.getIndex()).low();
                     long upper = fact == null ? Long.MIN_VALUE : fact.upper(a.getIndex(), a.getBase(), false);
-                    int size = f.dims.dims.size();
-                    String localNote = reason != null ? reason : f.dims.truncated ? "dimension-cap" : "-";
+                    int size = f.live.input(s).size();
+                    String localNote = reason != null ? reason : f.live.truncated ? "dimension-cap" : "-";
                     details.add(new Detail(result(body, s, a, min, upper, size, localNote, false),
                             graph == null ? "INTRA" : label(f.instance, k)));
                     low = Math.min(low, min);
@@ -334,7 +348,8 @@ final class BoundsSolver {
     private static Result result(Body body, Stmt s, ArrayAccess a, long min, long rel,
                                  int dimensions, String note, boolean failed) {
         boolean reached = min != Long.MAX_VALUE;
-        String status = failed ? "UNKNOWN" : !reached ? "UNREACHABLE"
+        String status = failed ? "UNKNOWN" : body.frames.isEmpty() ? "NOT_COVERED"
+                : !reached ? "UNREACHABLE"
                 : min >= 0 && rel < 0 ? "SAFE" : "UNKNOWN";
         return new Result(body.cfg.getIR().getMethod().getSignature(), s.getLineNumber(),
                 s.getIndex(), s instanceof LoadArray ? "read" : "write",

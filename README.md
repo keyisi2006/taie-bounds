@@ -16,7 +16,8 @@ Stage 1 · 流敏感、上下文敏感指针分析（默认 K=3）
 Stage 2 · 扩展整数 Octagon 数值抽象解释（上近似）
     │
     ├── SAFE         （已证明 0 <= index < array.length）
-    ├── UNREACHABLE  （当前入口与调用模型下不可达）
+    ├── NOT_COVERED  （所属方法没有分析上下文）
+    ├── UNREACHABLE  （方法已分析，所有上下文均未到达该语句）
     └── UNKNOWN
             │
             ▼
@@ -90,7 +91,7 @@ make build         # 构建含依赖的 Tai-e JAR 并准备 Tai-e/build/smt-nati
 | `jbounds` 选项 | 对应 Tai-e 选项 | 默认值 | 含义 |
 |---|---|---:|---|
 | `-m, --main <Class>` | `-m` | 无 | 指定入口主类（例如 `Main` 或 `pkg.Main`） |
-| `-e, --entry <spec>` | `entry` | `auto` | 入口选择：`auto`、`all` 或 `包名.类名.方法名`（含同名重载） |
+| `-e, --entry <spec>` | `entry` | `auto` | `auto`、`all` 或逗号分隔的 `包名.类名.方法名` 列表，可重复指定 `-e` |
 | `--classes <C1,C2>` | `--input-classes` | 全部 | 仅分析输入路径中的指定类（默认加载输入目录/源码中的全部类） |
 | `-o, --html <file>` | — | 无 | 输出单文件离线交互式 HTML 报告 |
 | `--tsv <file>` | `--output` | 临时文件 | 保留原始 TSV 三联文件（`.tsv`、`.contexts.tsv`、`.witnesses.tsv`） |
@@ -106,7 +107,7 @@ make build         # 构建含依赖的 Tai-e JAR 并准备 Tai-e/build/smt-nati
 | `--smt-depth <n>` | `smt-depth` | `12` | 符号执行最大调用栈深度（不含隐式类初始化与构造参数准备帧） |
 | `--smt-steps <n>` | `smt-steps` | `20000` | 单个目标访问点在符号执行中的最大状态步数预算 |
 | `--smt-timeout <ms>` | `smt-timeout-ms` | `3000` | 单个目标访问点（含 Z3 求解）的超时毫秒数 |
-| `--all` / `--color` / `-v` | — | 仅展开问题 / `auto` / 静默 | `--all` 展开 `SAFE`/`UNREACHABLE`；`--color` 取 `auto`/`always`/`never`；`-v` 显示完整 `javac` 与 Tai-e 日志 |
+| `--all` / `--color` / `-v` | — | 仅展开问题 / `auto` / 静默 | `--all` 展开 `SAFE`/`UNREACHABLE`/`NOT_COVERED`；`--color` 取 `auto`/`always`/`never`；`-v` 显示完整 `javac` 与 Tai-e 日志 |
 | `--fail-on-unsafe` | — | 关闭 | 检出任意 `UNSAFE` 时返回非零退出码（1），便于 CI / 脚本集成 |
 
 需要直接调用底层 Tai-e 时（例如自动化脚本或回归测试），同样支持：
@@ -118,6 +119,18 @@ java -jar Tai-e/build/tai-e-all-0.5.5-SNAPSHOT.jar \
 ```
 
 入口决定报告的适用范围。默认优先选择 `-m` 指定的主类，否则查找标准的 `public static void main(String[])`。没有主方法时，选择应用调用图中没有外部入边的强连通分量，把其中每个方法作为独立入口（涵盖没有其他调用者的递归组）。类初始化器总是额外的入口。分析可被任意外部代码调用的库时，建议使用 `--entry all`，此时每个方法还会接收一份未知参数。
+
+显式指定入口会替换自动选择的主方法，各入口作为独立的根参与同一次过程间分析。每个名称匹配全部同名重载，重复名称会去重。列表中有空项或任何方法不存在时会报错。`auto` 和 `all` 只能单独使用。关闭过程间分析或因预算超限回退到逐方法分析时，各方法独立分析，入口列表不再限定覆盖范围。
+
+自分析时，Tai-e 通过反射调用 `BoundsAnalysis.analyze`。可以把这个方法和 CLI 一起指定为入口。以下命令使用 K=3，将上下文预算提高到 8192，保留 HTML 和 TSV 输出。
+
+```sh
+./jbounds src/main/java/bounds \
+  --entry bounds.BoundsCli.main,bounds.BoundsAnalysis.analyze \
+  --max-contexts 8192 -o build/self-multi.html --tsv build/self-multi.tsv
+```
+
+也可以写成 `-e bounds.BoundsCli.main -e bounds.BoundsAnalysis.analyze`。直接调用 Tai-e 时用 `-a "bounds=entry:bounds.BoundsCli.main,bounds.BoundsAnalysis.analyze;max-contexts:8192"`。指定入口只补充方法根，无法重建框架回调时的实际参数和堆状态。
 
 ### 有状态的队列
 
@@ -194,11 +207,11 @@ make pointer-demo
 
 为便于人工阅读与演示，[ReportRenderer](src/main/java/bounds/ReportRenderer.java) 基于这三份 TSV 与源码目录生成两种人类友好视图（零外部依赖，不影响 TSV 机器格式）：
 
-- **终端诊断摘要**（[TerminalReport](src/main/java/bounds/TerminalReport.java)）：`./jbounds` 与 `make *-demo` 自动输出类 `rustc` 风格的彩色诊断（默认静默 Tai-e 启动日志），重点突出 **红色 `UNSAFE` 错误** 与 **黄色 `UNKNOWN` 警告**，定位源码行并用 `^^^^` / `~~~~` 标出数组访问表达式，同时将反例 JSON 翻译为可直接阅读的 Java 复现代码（如 `Integer.MAX_VALUE`、对象构造与别名变量）；`SAFE` 与 `UNREACHABLE` 默认折叠为紧凑汇总（可加 `--all` 展开）。
+- **终端诊断摘要**（[TerminalReport](src/main/java/bounds/TerminalReport.java)）：`./jbounds` 与 `make *-demo` 自动输出类 `rustc` 风格的彩色诊断（默认静默 Tai-e 启动日志），重点突出 **红色 `UNSAFE` 错误** 与 **黄色 `UNKNOWN` 警告**，定位源码行并用 `^^^^` / `~~~~` 标出数组访问表达式，同时将反例 JSON 翻译为可直接阅读的 Java 复现代码（如 `Integer.MAX_VALUE`、对象构造与别名变量）；`SAFE`、`UNREACHABLE` 和 `NOT_COVERED` 默认折叠为紧凑汇总（可加 `--all` 展开）。
 - **单文件交互式 HTML 报告**（[HtmlReport](src/main/java/bounds/HtmlReport.java)）：`./jbounds ... -o out.html` 生成单报告，`make report` 合并全部 5 组样例生成 `build/report.html`。纯内联 HTML/CSS/JS，双击即可离线打开，包含：
-  - 顶部可点击的 `UNSAFE` / `UNKNOWN` / `SAFE` / `UNREACHABLE` 概览卡片与三阶段分流条；
+  - 顶部可点击的 `UNSAFE` / `UNKNOWN` / `SAFE` / `UNREACHABLE` / `NOT_COVERED` 概览卡片与三阶段分流条；
   - 按状态、阶段（Stage 2 / Stage 3）、JVM 验证、样例组、类与关键字的实时筛选；
-  - 问题优先（`UNSAFE → UNKNOWN → SAFE → UNREACHABLE`）的两层渐进式抽屉：先展示高亮源码片段与可达调用上下文表格，点击任意上下文行展开具体越界下标、长度、可一键复制的 Java 复现代码与调用栈轨迹；
+  - 问题优先（`UNSAFE → UNKNOWN → NOT_COVERED → SAFE → UNREACHABLE`）的两层渐进式抽屉：先展示高亮源码片段与可达调用上下文表格，点击任意上下文行展开具体越界下标、长度、可一键复制的 Java 复现代码与调用栈轨迹；
   - 完整**源码视图**标签页（点击高亮行在源码中原地展开诊断抽屉）与深浅色主题切换。
 
 也可对已有 TSV 报告直接渲染，无需重跑分析：
@@ -212,9 +225,12 @@ make pointer-demo
 - **SAFE**：已证明所有可达上下文均满足 `0 <= index < array.length`（未排除空指针异常）。来自 Stage 2 时 `minIndex >= 0` 且 `maxIndexMinusLength <= -1`；来自 Stage 3 完备枚举时 `note` 标注 `smt-unsat`，同时保留 Stage 2 的数值界作为诊断信息。
 - **UNSAFE**：Stage 3 在某条真实符号路径上求得满足 `index < 0 || index >= array.length` 的具体输入模型（`note` 含 `smt-sat`），对应反例写入 `.witnesses.tsv`。若开启 `smt-verify:true` 且重放结果与目标不符，会自动降级回 `UNKNOWN`（`smt-verify-mismatch`）。
 - **UNKNOWN**：未能证明安全，也未构造出已确认的越界反例。`note` 给出具体原因，例如 `dimension-cap`、`intra-fallback:*`、`smt-loop-limit`、`smt-depth-limit`、`smt-step-limit`、`smt-timeout`、`smt-object-input`、`smt-opaque-call`、`smt-no-path` 等。
-- **UNREACHABLE**：在本次选择的入口和调用模型下没有可达状态。`note=no-context` 表示整个方法未收到调用。
+- **UNREACHABLE** 表示所属方法有分析上下文，但在所有已分析上下文中，这条访问语句的入口状态均为 ⊥。
+- **NOT_COVERED** 表示所属方法没有数值分析上下文（`note=no-context`），无法判断语句能否执行或是否安全。检查入口配置、反射或外部库回调。这些访问只出现在主表，不生成虚构上下文或 SMT 目标。`jbounds view` 会把旧报告中的 `UNREACHABLE` 加 `no-context` 识别为 `NOT_COVERED`。
 
-汇总规则：只要任一可达上下文为 `UNSAFE`，该访问点汇总为 `UNSAFE`；否则若任一上下文为 `UNKNOWN`，汇总为 `UNKNOWN`；仅当全部可达上下文均为 `SAFE` 时，汇总为 `SAFE`。明细最后一列按从旧到新的顺序列出调用者方法、`@IR编号` 和源码行（`ROOT` 表示入口，`*` 表示 `K=0`，`INTRA` 表示过程内分析）。
+`dimensions` 是该数组访问语句执行前的正维度数，主表取各上下文的最大值。`dimension-cap` 表示对应方法上下文内至少有一个程序点发生过截断，也可能是访问之前的语句。详细日志按上下文统计峰值维数（含执行语句时的临时布局）。矩阵预算按方法入口和每条 IR 语句的入口布局累加 `(2 × 维数)²`，不计临时矩阵、加宽历史和对象开销。
+
+汇总规则：只要任一可达上下文为 `UNSAFE`，该访问点汇总为 `UNSAFE`；否则若任一上下文为 `UNKNOWN`，汇总为 `UNKNOWN`；仅当至少一个上下文可达且全部可达上下文均为 `SAFE` 时，汇总为 `SAFE`。明细最后一列按从旧到新的顺序列出调用者方法、`@IR编号` 和源码行（`ROOT` 表示入口，`*` 表示 `K=0`，`INTRA` 表示过程内分析）。
 
 `.witnesses.tsv` 包含以下列：`method`、`line`、`stmt`、`access`、`context`、`entry`、`inputs`（JSON 格式的入口接收者与参数，支持数组、大数组稀疏表示 `{"length", "default", "elements"}`、构造函数调用 `{"new", "args"}` 以及对象/数组别名 `{"alias"}`）、`index`、`length`、`stack`（从入口到越界点的完整调用栈）和 `verification`：
 
@@ -240,10 +256,16 @@ make pointer-demo
 
 [HeapPlan](src/main/java/bounds/HeapPlan.java) 为每个方法上下文按需选取局部变量和堆位置，从下标、数组、分支和调用边界沿定义回溯，并在调用边上传播输入/输出依赖至不动点。只有整数和数组外层长度进入矩阵；普通引用仅在第一阶段参与地址与调用目标解析。
 
+如果一个调用既没有可分析的目标，也没有已知的库语义，第二阶段将其返回值视为未知。实参和结果仅在其他操作需要时才进入矩阵。若结果是只有一次定义的局部变量，且只在紧随调用的 `if` 中与常量比较（调用是该分支的唯一前驱），则省去这个临时维度，仍按原语义处理分支和调用对堆的影响。只要存在一个已知目标，就保留调用绑定。数组分配的外层长度和可能除零的整数除法、取余仍参与分析，因为它们会限制正常后继的可达性。相关用例见 [PruneCases](examples/PruneCases.java)。
+
+- [JavaModel](src/main/java/bounds/JavaModel.java) 对含 N 个常量的枚举 E，将 `E.values()` 的长度设为 N，将 `e.ordinal()` 限制在 [0, N−1]。这两个操作保留已有堆约束，类初始化屏障仍然生效。优先使用 Tai-e 的枚举字段信息。仅当 CLI 以默认类路径编译纯源码输入时，才用 ASM 从相同的编译依赖中补读缺失的枚举元数据。无法确认类型时沿用未知调用语义。`java.lang.System.exit(int)` 没有正常后继。
+- [FixedArrays](src/main/java/bounds/FixedArrays.java) 在类初始化器中寻找唯一写入的 `static final` 数组，检查正常返回前是否一定赋值。支持常量长度、数组字面量、`E.values()` 及使用其长度的分配。已知长度的读取无需额外堆维度，初始化器内赋值前的读取仍走普通字段分析。该规则只约束非空数组的长度，不推断引用非空或数组元素为常量。
 - [CallBinding](src/main/java/bounds/CallBinding.java) 在入参和出参之间按对应坐标投影约束，为被改写的形参和共享字段保留入口快照，返回时在临时矩阵中做闭包并投影掉旧值。
 - [Dimensions](src/main/java/bounds/Dimensions.java) 结合常数乘法、紧邻比较的除法和自然循环步长选择倍数维度，并在实参/形参、返回值和共享堆位置间传播所需系数。
+- [Liveness](src/main/java/bounds/Liveness.java) 在候选维度确定后，沿 CFG 反向求解活跃变量。普通局部变量保留到最后一次使用，紧跟除法的分支额外使用被除数。数值形参、选中的堆字段、入口快照以及带倍数的变量和它们的所有倍数在上下文内常驻。例如 `i = 2 * t` 后仍保留 `t` 与 `2t`，在排除溢出的前提下可证明 `i == 3` 不可达。
+- [Layout](src/main/java/bounds/Layout.java) 给每个程序点的活跃维度分配紧凑的行列编号。执行语句时临时加入写入目标，完成分支约束和闭包后，抽取后继所需的正负节点子矩阵。所有到达同一位置的路径共享布局，循环加宽保留独立的原始矩阵。投影会改变可参与加宽的约束，个别程序的精度可能变化。
 - [Octagon](src/main/java/bounds/Octagon.java) 以正负节点差分约束矩阵维护变量及其整数倍，执行最短路、整数紧闭包，并按有符号系数最大公约数归一化方向做至多两轮比例传播。m 个正维度对应 2m 个节点，单矩阵空间 O(m²)，单次完整闭包 O(m³)。
-- [Transfer](src/main/java/bounds/Transfer.java) 处理赋值、算术、数组长度、字段读写、引用复制、分支和 `switch`。对无法排除 32 位 `int` 溢出的算术指令保守遗忘目标及其倍数关系；Java 除法按向零截断处理。
+- [Transfer](src/main/java/bounds/Transfer.java) 处理赋值、算术、数组长度、字段读写、引用复制、分支和 `switch`。对无法排除 32 位 `int` 溢出的算术指令保守遗忘目标及其倍数关系；Java 除法按向零截断处理。排除溢出后，加减法还会保留结果与两个操作数的关系。例如 `x = a - b` 时，`x - a` 的界来自 `-b`，`x + b` 的界来自 `a`。原地更新使用赋值前的约束。
 - [BoundsSolver](src/main/java/bounds/BoundsSolver.java) 以 `(方法, 调用串, 语句)` 为工作队列节点，在循环头与递归边界采用延迟加宽，收敛后正逆序各做一次下降迭代。对于 `if (valid(a, i))` 这类紧跟调用的分支，在合并不同返回路径前分别检验条件。
 
 #### 比例传播示例
@@ -281,7 +303,7 @@ if (x >= 0 && x <= a.length / 2) {
 
 ## 回归实验
 
-运行 `make test` 执行全部 5 组回归测试（前 4 组在 `smt:false` 下保留对抽象解释各配置的独立回归断言，第 5 组 [SmtRegression.java](tests/SmtRegression.java) 在 `smt:true;smt-verify:true` 下验证全量三阶段结果、预算截断、自动加载原生库、互补性及 67/68 个隔离 JVM 反例重放）。
+运行 `make test` 时，[JavaRegression](tests/JavaRegression.java) 在关闭 SMT 的条件下检查 [JavaCases](examples/JavaCases.java) 和源码编译依赖，覆盖枚举 switch 映射表、固定长度、同名普通方法、倒序下标和整数回绕，并用 JVM 执行 10 个越界反例。下面汇总原有 5 组测试（前 4 组在 `smt:false` 下保留对抽象解释各配置的独立回归断言，第 5 组 [SmtRegression.java](tests/SmtRegression.java) 在 `smt:true;smt-verify:true` 下验证全量三阶段结果、预算截断、自动加载原生库、互补性及 67/68 个隔离 JVM 反例重放）。
 
 ### 1. Stage 2 数值域消融与 Stage 2 / Stage 3 互补性（BoundsDesign）
 
@@ -367,7 +389,7 @@ if (x >= 0 && x <= a.length / 2) {
 
 ## 范围与限制
 
-- **指针与数值抽象（Stage 1 & 2）**：沿已解析的对象引用字段链传播数值，数值字段只跟踪 `int` 和数组外层长度，忽略数组元素内容，从对象数组取出的引用在抽象解释中按未知处理。每个方法上下文最多 48 个正维度，最大辅助系数 4096；预算超限时丢弃未完成的过程间结果，回退到独立单方法分析（`intra-fallback`）。
+- **指针与数值抽象（Stage 1 & 2）**：沿已解析的对象引用字段链传播数值，数值字段只跟踪 `int` 和数组外层长度，忽略数组元素内容，从对象数组取出的引用在抽象解释中按未知处理。每个程序点的入口和语句执行布局分别最多 48 个正维度，最大辅助系数 4096；预算超限时丢弃未完成的过程间结果，回退到独立单方法分析（`intra-fallback`）。
 - **符号执行建模（Stage 3）**：支持 32 位整型（`boolean`/`byte`/`short`/`char`/`int`）、一维原始/引用数组、对象字段、静态字段、类初始化、异常抛出与捕获以及 `Math.abs`/`min`/`max`；不支持 `long`/`float`/`double` 算术运算、多维数组分配（`NewMultiArray`）、字符串、反射、`invokedynamic`、`native` 方法与多线程。遇到任何未建模操作、有界截断或外部对象输入时，仅允许用于构造反例，禁止将目标提升为 `SAFE`。
 - **类初始化顺序**：[ClassInitialization](src/main/java/bounds/ClassInitialization.java) 将外部入口的静态字段视为未知，不推断全程序类初始化顺序。Stage 3 按新鲜 JVM 的首次主动使用顺序执行 `<clinit>` 以构造可重放反例，同时标记 `class-initializer` 防止误作通用安全证明。
 - **反例重放**：`smt-verify` 默认关闭以避免自动执行未知字节码；开启后在 512 MiB 隔离子 JVM 中运行，对超过 16,000,000 元素的数组反例（如 `EdgeCases.wrap`）跳过分配并标注 `SKIPPED:large-array`。

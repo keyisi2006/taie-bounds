@@ -1,7 +1,10 @@
 package bounds;
 
+import pascal.taie.ir.exp.ArithmeticExp;
 import pascal.taie.ir.exp.InstanceFieldAccess;
+import pascal.taie.ir.exp.NewArray;
 import pascal.taie.ir.exp.NewInstance;
+import pascal.taie.ir.exp.NewMultiArray;
 import pascal.taie.ir.exp.Var;
 import pascal.taie.ir.stmt.*;
 import pascal.taie.language.classes.JField;
@@ -42,22 +45,83 @@ final class HeapPlan {
                 require(a.getIndex());
             }
         }
+        Set<Var> untrackedGuards = opaqueGuardResults();
         for (Stmt s : ir) {
             if (s instanceof StoreField store && owner.accesses.containsKey(store)) stores.add(store);
             if (s.getDef().orElse(null) instanceof Var v && numeric(v)) {
                 if (ir.isThisOrParam(v)) reassigned.add(v);
-                var sources = dependencies.computeIfAbsent(v, ignored -> new LinkedHashSet<>());
-                for (var use : s.getUses()) if (use instanceof Var u && numeric(u)) sources.add(u);
+                // Known calls get their inputs below. An opaque result is
+                // unconstrained, even when a later access needs its value.
+                if (!(s instanceof Invoke)) {
+                    var sources = dependencies.computeIfAbsent(v, ignored -> new LinkedHashSet<>());
+                    for (var use : s.getUses()) if (use instanceof Var u && numeric(u)) sources.add(u);
+                }
             }
-            if (s instanceof If || s instanceof SwitchStmt)
-                for (var use : s.getUses()) if (use instanceof Var v) require(v);
+            if (s instanceof If || s instanceof SwitchStmt) {
+                for (var use : s.getUses()) {
+                    if (use instanceof Var v && !untrackedGuards.contains(v)) require(v);
+                }
+            }
+            requireNormalFlow(s);
             if (inter && s instanceof Invoke call) {
-                call.getInvokeExp().getArgs().forEach(this::require);
-                if (call.getResult() != null) require(call.getResult());
+                var dispatch = owner.calls.get(call);
+                // Preserve argument/return bindings for mixed dispatch, too.
+                if (dispatch != null && !dispatch.targets().isEmpty()) {
+                    call.getInvokeExp().getArgs().forEach(this::require);
+                    if (call.getResult() != null) require(call.getResult());
+                }
             }
             if (inter && s instanceof Return ret && ret.getValue() != null) require(ret.getValue());
         }
         if (inter) ir.getParams().forEach(this::require);
+    }
+
+    // Transfer can refine or block the normal successor even if the
+    // result is used only by an opaque call.
+    private void requireNormalFlow(Stmt s) {
+        if (s instanceof New n) {
+            if (n.getRValue() instanceof NewArray a) require(a.getLength());
+            if (n.getRValue() instanceof NewMultiArray a) require(a.getLength(0));
+        } else if (s instanceof Binary b && b.getRValue() instanceof ArithmeticExp a
+                && (a.getOperator() == ArithmeticExp.Op.DIV || a.getOperator() == ArithmeticExp.Op.REM)) {
+            Integer divisor = Dimensions.constant(a.getOperand2());
+            // Transfer checks for division by zero only for tracked results.
+            if (divisor == null || divisor == 0) require(b.getLValue());
+        }
+    }
+
+    /** A fresh unknown compared only to a literal cannot constrain another
+     * coordinate. Keep the call and both CFG edges, dropping just the coordinate. */
+    private Set<Var> opaqueGuardResults() {
+        var ir = owner.cfg.getIR();
+        Map<Var, Invoke> candidates = new HashMap<>();
+        owner.calls.forEach((call, dispatch) -> {
+            Var v = call.getResult();
+            if (dispatch.opaque() && dispatch.targets().isEmpty() && v != null
+                    && Dimensions.integer(v) && !ir.isThisOrParam(v)) candidates.put(v, call);
+        });
+        if (candidates.isEmpty()) return Set.of();
+
+        Set<Var> tested = new HashSet<>();
+        for (Stmt s : ir) {
+            if (s.getDef().orElse(null) instanceof Var v && candidates.get(v) != s) candidates.remove(v);
+            for (var use : s.getUses()) {
+                if (!(use instanceof Var v)) continue;
+                Invoke call = candidates.get(v);
+                if (call == null) continue;
+                if (!(s instanceof If test) || !tested.add(v) || !directLiteralTest(call, test))
+                    candidates.remove(v);
+            }
+        }
+        return candidates.keySet();
+    }
+
+    private boolean directLiteralTest(Invoke call, If test) {
+        // A loop may revisit the same syntactic use without a fresh result.
+        var preds = owner.cfg.getPredsOf(test);
+        var cond = test.getCondition();
+        return preds.size() == 1 && preds.contains(call)
+                && (cond.getOperand1().isConst() || cond.getOperand2().isConst());
     }
 
     // In a leaf method whose only heap operations are on this, a definite
@@ -101,6 +165,7 @@ final class HeapPlan {
         if (!enabled) return;
         owner.accesses.forEach((op, access) -> {
             if (op instanceof LoadField load && locals.contains(load.getLValue())) {
+                if (owner.model.arrays.length(load) != null) return;
                 needed.addAll(access.locations());
                 observed.computeIfAbsent(access.field(), ignored -> new LinkedHashSet<>())
                         .addAll(access.locations());
@@ -215,6 +280,8 @@ final class HeapPlan {
 
     Octagon load(LoadField load, Octagon in) {
         Var dest = load.getLValue();
+        Integer length = owner.model.arrays.length(load);
+        if (length != null) return in.assign(dest, new Octagon.Range(length, length));
         Access access = owner.accesses.get(load);
         if (access == null || access.locations().isEmpty()) return in.forget(dest);
         Octagon joined = null;

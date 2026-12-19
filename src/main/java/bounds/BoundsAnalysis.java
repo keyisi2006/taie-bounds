@@ -43,7 +43,8 @@ public final class BoundsAnalysis extends ProgramAnalysis<List<BoundsSolver.Resu
         if (inter) {
             var graph = new CallGraph(methods, entry, options.getBoolean("closed-world"));
             try {
-                var solver = new BoundsSolver(methods, selected, graph, k, limit, options.getBoolean("fields"));
+                var solver = new BoundsSolver(methods, selected, graph, k, limit, options.getBoolean("fields"),
+                        options.getBoolean("compiler-classpath"));
                 report = solver.solve(null);
                 if (options.getBoolean("smt") && report.results().stream().anyMatch(r -> r.status().equals("UNKNOWN"))) {
                     var program = new SymbolicProgram(solver.instances(), methods, k);
@@ -68,7 +69,8 @@ public final class BoundsAnalysis extends ProgramAnalysis<List<BoundsSolver.Resu
         List<Detail> details = new ArrayList<>();
         for (var m : methods) {
             if (m.getIR().getStmts().stream().noneMatch(s -> Dimensions.access(s) != null)) continue;
-            var solver = new BoundsSolver(List.of(m), mode, null, 0, 1, getOptions().getBoolean("fields"));
+            var solver = new BoundsSolver(List.of(m), mode, null, 0, 1, getOptions().getBoolean("fields"),
+                    getOptions().getBoolean("compiler-classpath"));
             Report local;
             try {
                 local = solver.solve(note);
@@ -107,10 +109,12 @@ public final class BoundsAnalysis extends ProgramAnalysis<List<BoundsSolver.Resu
     private void write(Report report, String mode, List<Witness> witnesses) {
         var lines = new ArrayList<String>();
         lines.add(HEADER);
-        int safe = 0, unsafe = 0, unknown = 0;
+        int safe = 0, unsafe = 0, unknown = 0, unreachable = 0, notCovered = 0;
         for (var r : report.results()) {
             if (r.status().equals("SAFE")) safe++;
             if (r.status().equals("UNKNOWN")) unknown++;
+            if (r.status().equals("UNREACHABLE")) unreachable++;
+            if (r.status().equals("NOT_COVERED")) notCovered++;
             if (r.status().equals("UNSAFE")) unsafe++;
             lines.add(row(r));
         }
@@ -138,8 +142,8 @@ public final class BoundsAnalysis extends ProgramAnalysis<List<BoundsSolver.Resu
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-        System.out.printf("bounds %s: %d SAFE, %d UNSAFE, %d UNKNOWN, %d UNREACHABLE -> %s%n",
-                mode, safe, unsafe, unknown, report.results().size() - safe - unsafe - unknown, file);
+        System.out.printf("bounds %s: %d SAFE, %d UNSAFE, %d UNKNOWN, %d UNREACHABLE, %d NOT_COVERED -> %s%n",
+                mode, safe, unsafe, unknown, unreachable, notCovered, file);
         System.out.println("Witness report: " + models);
         System.out.println("Context report: " + contexts);
     }

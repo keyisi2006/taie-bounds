@@ -38,6 +38,7 @@ final class PointerAnalysis {
 
     static final class Instance {
         final CFG<Stmt> cfg;
+        final JavaModel model;
         final List<Invoke> context;
         final Set<Stmt> barriers;
         final Map<Invoke, Calls> calls = new LinkedHashMap<>();
@@ -49,7 +50,8 @@ final class PointerAnalysis {
         boolean exceptionalExit;
         boolean root;
 
-        Instance(CFG<Stmt> cfg, List<Invoke> context, Set<Stmt> barriers) {
+        Instance(CFG<Stmt> cfg, List<Invoke> context, Set<Stmt> barriers, JavaModel model) {
+            this.model = model;
             this.cfg = cfg;
             this.context = context;
             this.barriers = barriers;
@@ -72,6 +74,7 @@ final class PointerAnalysis {
 
     private final Map<JMethod, CFG<Stmt>> cfgs;
     private final Map<JMethod, Set<Stmt>> barriers = new HashMap<>();
+    private final JavaModel model;
     private final CallGraph graph;
     private final int k;
     private final int limit;
@@ -82,7 +85,8 @@ final class PointerAnalysis {
     private final Deque<Node> worklist = new ArrayDeque<>();
     private final Set<Node> queued = new HashSet<>();
 
-    PointerAnalysis(Map<JMethod, CFG<Stmt>> cfgs, CallGraph graph, int k, int limit) {
+    PointerAnalysis(Map<JMethod, CFG<Stmt>> cfgs, CallGraph graph, int k, int limit, JavaModel model) {
+        this.model = model;
         this.cfgs = cfgs;
         this.graph = graph;
         this.k = k;
@@ -142,7 +146,7 @@ final class PointerAnalysis {
         if (instances.size() >= limit) throw new BoundsSolver.Budget("context-budget");
         var cfg = cfgs.get(method);
         owner = new Instance(cfg, context,
-                barriers.computeIfAbsent(method, ignored -> ClassInitialization.barriers(cfg)));
+                barriers.computeIfAbsent(method, ignored -> ClassInitialization.barriers(cfg)), model);
         instances.put(key, owner);
         for (var e : method.getIR().getExceptionEntries()) {
             var state = new State();
@@ -227,6 +231,12 @@ final class PointerAnalysis {
     }
 
     private State invoke(Node node, State in, Invoke call) {
+        // The active-use barrier has already run. Neither enum operation
+        // mutates the heap, and System.exit has no normal continuation.
+        if (model.enumResult(call) != null || JavaModel.exits(call)) {
+            node.owner.calls.put(call, new Calls(List.of(), false));
+            return JavaModel.exits(call) ? null : in;
+        }
         Map<JMethod, Refs> targets = new LinkedHashMap<>();
         boolean opaque = resolve(call, in, targets);
         State output = null;

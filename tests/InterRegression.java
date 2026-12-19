@@ -30,7 +30,10 @@ public class InterRegression extends Regression {
             if (r[6].equals("SAFE"))
                 check(Long.parseLong(r[7]) >= 0 && Long.parseLong(r[8]) < 0, Arrays.toString(r));
             if (name.equals("inter-cap")) check(r[10].equals("intra-fallback:context-budget"), r[10]);
-            else if (!r[6].equals("UNREACHABLE")) check(r[10].equals("-"), r[10]);
+            else if (r[6].equals("NOT_COVERED")) {
+                check(r[10].equals("no-context") && r[9].equals("0")
+                        && r[7].equals("-") && r[8].equals("-"), Arrays.toString(r));
+            } else check(r[10].equals("-"), r[10]);
             result.merge(method(r), r[6], (a, b) -> a + "," + b);
         }
         if (name.startsWith("inter-")) {
@@ -68,9 +71,35 @@ public class InterRegression extends Regression {
         check(deep.stream().anyMatch(r -> r[6].equals("UNKNOWN")), "Lost a deep bug");
     }
 
+    private static void verifyPruning() throws Exception {
+        var status = statuses("pruning", 77);
+        expect(status, "SAFE", "lengthGuard", "multiLengthGuard", "multipleUses", "singleUse", "opaqueArgs",
+                "write", "parity");
+        expect(status, "UNREACHABLE", "division", "remainder", "repeatedTest");
+        expect(status, "UNKNOWN", "sideEffect", "evenBranch");
+        witness("evenBranch", () -> PruneCases.evenBranch(new int[3]));
+        int sequential = 0;
+        for (var r : rows(dir, "pruning")) {
+            switch (method(r)) {
+                case "singleUse", "opaqueArgs" -> check(r[9].equals("1"), "Dead temporary: " + Arrays.toString(r));
+                case "sequential" -> {
+                    // Each index dies at its access. Only a.length survives to the last constant write.
+                    String dimensions = ++sequential <= 64 ? "2" : "1";
+                    check(r[6].equals("SAFE") && r[9].equals(dimensions) && r[10].equals("-"),
+                            "Live dimension count: " + Arrays.toString(r));
+                }
+                case "lengthGuard", "multiLengthGuard" -> check(r[7].equals("0") && r[8].equals("-1"),
+                        "Lost allocation guard: " + Arrays.toString(r));
+                case "write" -> check(r[7].equals("3") && r[8].equals("-1"), "Lost actual: " + Arrays.toString(r));
+            }
+        }
+        check(sequential == 65, "Missing sequential accesses");
+    }
+
     public static void main(String[] args) throws Exception {
         dir = Path.of(args[0]);
         concrete();
+        verifyPruning();
         for (int k = 0; k <= 3; k++) verifyContext(k);
         var intra = statuses("inter-off", 35);
         expect(intra, "UNKNOWN", "put", "odd", "predicate", "requireThenRead", "fromLast", "fromArray");
@@ -82,13 +111,22 @@ public class InterRegression extends Regression {
         var open = statuses("inter-open", 35);
         expect(open, "UNKNOWN", "dispatch", "unsafeDispatch", "mixedTargets");
         expect(open, "SAFE", "knownReceiver");
-        var auto = statuses("entry-auto", 2);
+        var auto = statuses("entry-auto", 3);
         expect(auto, "SAFE", "write");
-        expect(auto, "UNREACHABLE", "other");
-        expect(statuses("entry-all", 2), "UNKNOWN", "write", "other");
-        var selected = statuses("entry-other", 2);
-        expect(selected, "UNREACHABLE", "write");
-        expect(selected, "UNKNOWN", "other");
-        System.out.println("PASS: 37 additional accesses, K=0..3, entries, dispatch, budget, 11 JVM witnesses");
+        expect(auto, "NOT_COVERED,NOT_COVERED", "other");
+        check(rows(dir, "entry-auto.contexts").size() == 1, "No synthetic context for omitted methods");
+        var all = statuses("entry-all", 3);
+        expect(all, "UNKNOWN", "write");
+        expect(all, "UNKNOWN,UNREACHABLE", "other");
+        var selected = statuses("entry-other", 3);
+        expect(selected, "NOT_COVERED", "write");
+        expect(selected, "UNKNOWN,UNREACHABLE", "other");
+        var multi = statuses("entry-multi", 3);
+        expect(multi, "SAFE", "write");
+        expect(multi, "UNKNOWN,UNREACHABLE", "other");
+        var details = rows(dir, "entry-multi.contexts");
+        check(details.size() == 3 && details.stream().filter(r -> r[11].equals("ROOT")).count() == 2,
+                "Repeated names must not duplicate roots");
+        System.out.println("PASS: 115 additional accesses, K=0..3, entries, dispatch, pruning, budget, 12 JVM witnesses");
     }
 }

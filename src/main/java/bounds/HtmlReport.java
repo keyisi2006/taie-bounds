@@ -53,6 +53,7 @@ final class HtmlReport {
         stats.put("unknown", s.unknown());
         stats.put("safe", s.safe());
         stats.put("unreachable", s.unreachable());
+        stats.put("notCovered", s.notCovered());
         stats.put("safeStage2", s.safeStage2());
         stats.put("safeStage3", s.safeStage3());
         stats.put("smtTargets", s.smtTargets());
@@ -94,7 +95,7 @@ final class HtmlReport {
             item.put("status", f.status());
             item.put("lower", f.lower());
             item.put("relativeUpper", f.relativeUpper());
-            item.put("boundsText", formatBounds(f.lower(), f.relativeUpper()));
+            item.put("boundsText", f.status().equals("NOT_COVERED") ? "未覆盖" : formatBounds(f.lower(), f.relativeUpper()));
             item.put("dimensions", f.dimensions());
             item.put("note", f.note());
             item.put("noteText", explainNote(f.note()));
@@ -104,10 +105,11 @@ final class HtmlReport {
             item.put("sourceLine", sourceLine);
             item.put("spanStart", spanStart);
             item.put("spanEnd", spanEnd);
-            List<ContextView> reachableContexts = f.status().equals("UNREACHABLE")
+            boolean noDetails = f.status().equals("UNREACHABLE") || f.status().equals("NOT_COVERED");
+            List<ContextView> reachableContexts = noDetails
                     ? List.of()
                     : f.contexts().stream().filter(c -> !c.status().equals("UNREACHABLE")).toList();
-            int hiddenUnreachable = f.status().equals("UNREACHABLE")
+            int hiddenUnreachable = noDetails
                     ? 0
                     : f.contexts().size() - reachableContexts.size();
             item.put("verification", f.primaryVerification());

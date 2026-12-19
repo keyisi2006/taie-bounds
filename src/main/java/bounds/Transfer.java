@@ -16,6 +16,11 @@ final class Transfer {
 
     Octagon statement(Stmt stmt, Octagon in) {
         var heap = dims.heap;
+        if (stmt instanceof Invoke call) {
+            if (JavaModel.exits(call)) return null;
+            Range result = heap.owner.model.enumResult(call);
+            if (result != null) return call.getResult() == null ? in : in.assign(call.getResult(), result);
+        }
         if (heap.enabled) {
             if (stmt instanceof New n && n.getRValue() instanceof NewInstance) return heap.allocate(n, in);
             if (stmt instanceof StoreField store) return heap.store(store, in);
@@ -38,7 +43,7 @@ final class Transfer {
                 return copy(in, lhs, c.getValue());
             return in.forget(lhs);
         }
-        if (dims.node(lhs) < 0) return in;
+        if (in.space.node(lhs) < 0) return in;
         if (rhs instanceof IntLiteral c) return in.assign(lhs, new Range(c.getValue(), c.getValue()));
         if (rhs instanceof Var v && integer(v)) return copy(in, lhs, v);
         if (rhs instanceof ArrayLengthExp len) return copy(in, lhs, len.getBase());
@@ -71,12 +76,12 @@ final class Transfer {
             case ADD -> {
                 if (r.singleton()) yield affine(in, x, a, 1, q);
                 if (l.singleton()) yield affine(in, x, b, 1, p);
-                yield in.assign(x, in.binary(a, b, true));
+                yield in.assignBinary(x, a, b, true);
             }
             case SUB -> {
                 if (r.singleton()) yield affine(in, x, a, 1, -q);
                 if (l.singleton()) yield affine(in, x, b, -1, p);
-                yield in.assign(x, in.binary(a, b, false));
+                yield in.assignBinary(x, a, b, false);
             }
             case MUL -> {
                 if (r.singleton()) yield affine(in, x, a, q, 0);
@@ -134,7 +139,7 @@ final class Transfer {
 
     private boolean le(Octagon d, Var x, Var y, int offset, Division div) {
         if (!d.assume(x, 1, y, offset)) return false;
-        if (div == null || div.result() != y || dims.node(x, div.divisor()) < 0) return true;
+        if (div == null || div.result() != y || d.space.node(x, div.divisor()) < 0) return true;
         // x - offset <= trunc(t/k). If x - offset is positive, the true branch
         // implies t >= 0. Otherwise a negative numerator can truncate to zero.
         if (d.range(div.dividend()).low() >= 0 || d.range(x).low() - offset >= 1) {

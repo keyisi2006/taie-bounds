@@ -1,5 +1,6 @@
 package bounds;
 
+import bounds.Layout.Cell;
 import pascal.taie.ir.exp.Var;
 import pascal.taie.language.type.ArrayType;
 
@@ -16,7 +17,7 @@ import static bounds.Dimensions.*;
  */
 final class Octagon {
     private static final long INF = Long.MAX_VALUE / 4;
-    private final Dimensions space;
+    final Layout space;
     private final int n;
     private final long[] d;
     // Some normal path may have changed fields not named in this method.
@@ -34,26 +35,62 @@ final class Octagon {
         }
     }
 
-    private Octagon(Dimensions space, int n, long[] d, boolean opaqueWrites) {
+    private Octagon(Layout space, int n, long[] d, boolean opaqueWrites) {
         this.space = space;
         this.n = n;
         this.d = d;
         this.opaqueWrites = opaqueWrites;
     }
 
-    private static Octagon empty(Dimensions space, int n) {
+    private static Octagon empty(Layout space, int n) {
         Octagon a = new Octagon(space, n, new long[n * n], false);
         Arrays.fill(a.d, INF);
         for (int i = 0; i < n; i++) a.d[i * n + i] = 0;
         return a;
     }
 
-    static Octagon top(Dimensions space) { return empty(space, 2 * space.dims.size()).close(); }
+    static Octagon top(Layout space) { return empty(space, 2 * space.size()).close(); }
 
     Octagon copy() { return new Octagon(space, n, d.clone(), opaqueWrites); }
 
+    /** Move a closed fact between layouts in the same context. The retained
+     * principal submatrix already includes paths through departing coordinates.
+     * New coordinates start independently at their type bounds. This also
+     * handles a coordinate that was absent due to the previous point's cap. */
+    Octagon relayout(Layout target) {
+        if (space == target) return this;
+        if (space.plan != target.plan) throw new IllegalArgumentException("Different method contexts");
+        int m = 2 * target.size();
+        int[] rows = new int[m];
+        long[] upper = new long[m];
+        for (int i = 0; i < m; i += 2) {
+            Dim x = target.dim(i);
+            int old = space.node(x.var(), x.factor());
+            rows[i] = old;
+            rows[i ^ 1] = old < 0 ? -1 : old ^ 1;
+            if (old < 0) {
+                Range fresh = type(x.var()).times(x.factor());
+                upper[i] = fresh.high;
+                upper[i ^ 1] = -fresh.low;
+            } else {
+                upper[i] = bound(old, old ^ 1) / 2;
+                upper[i ^ 1] = bound(old ^ 1, old) / 2;
+            }
+        }
+        long[] matrix = new long[m * m];
+        for (int i = 0; i < m; i++) for (int j = 0; j < m; j++) {
+            if (i != j) matrix[i * m + j] = rows[i] >= 0 && rows[j] >= 0
+                    ? bound(rows[i], rows[j]) : upper[i] + upper[j ^ 1];
+        }
+        return new Octagon(target, m, matrix, opaqueWrites);
+    }
+
+    private void checkLayout(Octagon other) {
+        if (space != other.space) throw new IllegalArgumentException("Mismatched DBM layouts");
+    }
+
     boolean same(Octagon other) {
-        return other != null && opaqueWrites == other.opaqueWrites && Arrays.equals(d, other.d);
+        return other != null && space == other.space && opaqueWrites == other.opaqueWrites && Arrays.equals(d, other.d);
     }
 
     long bound(int i, int j) { return d[i * n + j]; }
@@ -103,7 +140,7 @@ final class Octagon {
             restrict(i, type(x.var()).times(x.factor()));
         }
         if (!tighten()) return null;
-        if (space.mode == Mode.INTERVAL) {
+        if (space.plan.mode == Mode.INTERVAL) {
             for (int i = 0; i < n; i++) for (int j = 0; j < n; j++) {
                 if (i != j) d[i * n + j] = bound(i, i ^ 1) / 2 + bound(j ^ 1, j) / 2;
             }
@@ -182,10 +219,10 @@ final class Octagon {
 
     /** Opaque effects propagate through wrappers even when they name no fields. */
     Octagon havoc() {
-        if (!space.heap.enabled) return this;
+        if (!space.plan.heap.enabled) return this;
         Octagon out = copy();
         out.opaqueWrites = true;
-        var fields = space.heap.cells.values();
+        var fields = space.plan.heap.cells.values();
         for (int i = 0; i < n; i++) if (fields.contains(space.dim(i).var())) {
             for (int j = 0; j < n; j++) if (i != j) out.d[i * n + j] = out.d[j * n + i] = INF;
         }
@@ -210,23 +247,59 @@ final class Octagon {
                 out.d[i * n + j] += off[i] - off[j];
             return out.close();
         }
-        for (int i = 0; i < n; i++) if (space.dim(i).var() == x) {
-            for (int j = 0; j < n; j++) if (i != j) out.d[i * n + j] = out.d[j * n + i] = INF;
-        }
+        out.reset(x, r);
+        if (y == null) return out.close();
         for (int i = 0; i < n; i += 2) if (space.dim(i).var() == x) {
             int f = space.coefficient(i);
-            out.restrict(i, r.times(f));
-            if (y == null || Math.abs(k) * f > MAX_FACTOR) continue;
+            if (Math.abs(k) * f > MAX_FACTOR) continue;
             int j = space.node(y, (int) Math.abs(k) * f);
             if (j < 0) continue;
             if (k < 0) j ^= 1;
-            // Preserve implications through the old value even for x := -x.
-            for (int t = 0; t < n; t++) if (space.dim(t).var() != x) {
-                out.constrain(i, t, bound(j, t) + f * c);
-                out.constrain(t, i, bound(t, j) - f * c);
-            }
+            relate(out, i, j, new Range(f * c, f * c));
         }
         return out.close();
+    }
+
+    // Private copy only. Kill both signs of every scale before installing any bounds.
+    private void reset(Var x, Range r) {
+        for (int i = 0; i < n; i++) if (space.dim(i).var() == x) {
+            for (int j = 0; j < n; j++) if (i != j) d[i * n + j] = d[j * n + i] = INF;
+        }
+        for (int i = 0; i < n; i += 2) if (space.dim(i).var() == x)
+            restrict(i, r.times(space.coefficient(i)));
+    }
+
+    /** x = a +/- b. Bound x - a by +/- b and x - (+/- b) by a.
+     * Both operand ranges and rows refer to the pre-state. */
+    Octagon assignBinary(Var x, Var a, Var b, boolean sum) {
+        if (space.node(x) < 0) return this;
+        Range r = binary(a, b, sum);
+        if (!r.fits()) return forget(x);
+        Range left = range(a), right = range(b).times(sum ? 1 : -1);
+        Octagon out = copy();
+        out.reset(x, r);
+        for (int i = 0; i < n; i += 2) if (space.dim(i).var() == x) {
+            int f = space.coefficient(i);
+            int j = space.node(a, f), k = space.node(b, f);
+            if (j >= 0) relate(out, i, j, right.times(f));
+            if (k >= 0) relate(out, i, sum ? k : k ^ 1, left.times(f));
+        }
+        return out.close();
+    }
+
+    // out[i] - old[j] is in delta. If both refer to x, preserve relations
+    // to unaffected coordinates via the old row, never to the new x itself.
+    private void relate(Octagon out, int i, int j, Range delta) {
+        Var x = space.dim(i).var();
+        if (space.dim(j).var() != x) {
+            out.constrain(i, j, delta.high);
+            out.constrain(j, i, -delta.low);
+        } else {
+            for (int t = 0; t < n; t++) if (space.dim(t).var() != x) {
+                out.constrain(i, t, bound(j, t) + delta.high);
+                out.constrain(t, i, bound(t, j) - delta.low);
+            }
+        }
     }
 
     /** Simultaneously rename a projection of source into this fact and intersect.
@@ -263,7 +336,7 @@ final class Octagon {
         int size = n;
         for (int i = 0; i < n; i += 2) {
             Var v = space.dim(i).var();
-            boolean changed = writes.contains(v) || unknownEffects && space.heap.cells.containsValue(v);
+            boolean changed = writes.contains(v) || unknownEffects && space.plan.heap.cells.containsValue(v);
             post[i] = changed ? size : i;
             post[i ^ 1] = post[i] ^ 1;
             if (changed) size += 2;
@@ -315,6 +388,7 @@ final class Octagon {
 
     Octagon join(Octagon rhs) {
         if (rhs == null || this == rhs) return this;
+        checkLayout(rhs);
         Octagon result = !opaqueWrites && rhs.opaqueWrites ? copy() : null;
         if (result != null) result.opaqueWrites = true;
         for (int i = 0; i < d.length; i++) if (d[i] < rhs.d[i]) {
@@ -325,6 +399,7 @@ final class Octagon {
     }
 
     Octagon widen(Octagon next) {
+        checkLayout(next);
         Octagon raw = copy();
         raw.opaqueWrites |= next.opaqueWrites;
         for (int i = 0; i < d.length; i++) if (d[i] < next.d[i]) raw.d[i] = INF;
@@ -332,6 +407,7 @@ final class Octagon {
     }
 
     Octagon intersect(Octagon other) {
+        checkLayout(other);
         Octagon out = copy();
         for (int i = 0; i < d.length; i++) out.d[i] = Math.min(d[i], other.d[i]);
         return out.close();

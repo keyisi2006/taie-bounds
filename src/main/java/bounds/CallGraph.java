@@ -35,6 +35,7 @@ final class CallGraph {
         }
         var scc = new SCC<>(graph);
         scc.getTrueComponents().forEach(recursive::addAll);
+        entry = entry.strip();
         if (entry.equals("all")) {
             roots.addAll(methods);
         } else if (entry.equals("auto")) {
@@ -58,12 +59,23 @@ final class CallGraph {
                 }
             }
         } else {
+            Set<String> requested = new LinkedHashSet<>();
+            for (String token : entry.split(",", -1)) {
+                String name = token.strip();
+                if (name.isEmpty() || name.equals("auto") || name.equals("all"))
+                    throw new IllegalArgumentException("Expected auto, all or a comma-separated list of Class.method entries");
+                requested.add(name);
+            }
+            Set<String> missing = new LinkedHashSet<>(requested);
             for (JMethod m : methods) {
                 String name = m.getDeclaringClass().getName() + "." + m.getName();
-                if (name.equals(entry)) roots.add(m);
+                if (requested.contains(name)) {
+                    roots.add(m); // Include every overload, even after the first match.
+                    missing.remove(name);
+                }
             }
-            if (roots.isEmpty()) throw new IllegalArgumentException("No application entry " + entry
-                    + " (expected auto, all or fully.qualified.Class.method)");
+            if (!missing.isEmpty()) throw new IllegalArgumentException(
+                    "No application entry for " + String.join(", ", missing));
         }
         // The ordinary IR has no explicit sites for JVM-triggered class initialization.
         methods.stream().filter(JMethod::isStaticInitializer).forEach(roots::add);
