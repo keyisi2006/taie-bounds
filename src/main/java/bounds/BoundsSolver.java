@@ -112,14 +112,16 @@ final class BoundsSolver {
             }
             return initial;
         }
+    }
 
-        String label(int k) {
-            if (k == 0) return "*";
-            if (instance.context.isEmpty()) return "ROOT";
-            return instance.context.stream().map(s -> s.getContainer().getSignature()
-                    + "@" + s.getIndex() + "(L" + s.getLineNumber() + ")")
-                    .collect(Collectors.joining(" -> "));
-        }
+    Collection<Instance> instances() { return spaces.keySet(); }
+
+    static String label(Instance instance, int k) {
+        if (k == 0) return "*";
+        if (instance.context.isEmpty()) return "ROOT";
+        return instance.context.stream().map(s -> s.getContainer().getSignature()
+                + "@" + s.getIndex() + "(L" + s.getLineNumber() + ")")
+                .collect(Collectors.joining(" -> "));
     }
 
     static final class Budget extends RuntimeException {
@@ -318,7 +320,7 @@ final class BoundsSolver {
                     int size = f.dims.dims.size();
                     String localNote = reason != null ? reason : f.dims.truncated ? "dimension-cap" : "-";
                     details.add(new Detail(result(body, s, a, min, upper, size, localNote, false),
-                            graph == null ? "INTRA" : f.label(k)));
+                            graph == null ? "INTRA" : label(f.instance, k)));
                     low = Math.min(low, min);
                     high = Math.max(high, upper);
                     dimensions = Math.max(dimensions, size);

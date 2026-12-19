@@ -10,10 +10,12 @@ import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 
 import static bounds.BoundsSolver.*;
+import static bounds.SmtRefinement.Witness;
 
 /** Tai-e entry point. Aggregate by access, with a companion TSV for individual contexts. */
 public final class BoundsAnalysis extends ProgramAnalysis<List<BoundsSolver.Result>> {
@@ -37,10 +39,18 @@ public final class BoundsAnalysis extends ProgramAnalysis<List<BoundsSolver.Resu
                 .filter(m -> !m.isAbstract() && !m.isNative())
                 .sorted(Comparator.comparing(JMethod::getSignature)).toList();
         Report report;
+        List<Witness> witnesses = List.of();
         if (inter) {
             var graph = new CallGraph(methods, entry, options.getBoolean("closed-world"));
             try {
-                report = new BoundsSolver(methods, selected, graph, k, limit, options.getBoolean("fields")).solve(null);
+                var solver = new BoundsSolver(methods, selected, graph, k, limit, options.getBoolean("fields"));
+                report = solver.solve(null);
+                if (options.getBoolean("smt") && report.results().stream().anyMatch(r -> r.status().equals("UNKNOWN"))) {
+                    var program = new SymbolicProgram(solver.instances(), methods, k);
+                    var smt = new SmtRefinement(new SmtRefinement.Limits(options), program);
+                    report = smt.refine(report, targetClassPath());
+                    witnesses = smt.witnesses();
+                }
             } catch (Budget exhausted) {
                 // No incomplete interprocedural fixpoint may be used as a safety proof.
                 System.err.println("bounds: " + exhausted.getMessage() + ", reanalyzing all methods independently");
@@ -49,7 +59,7 @@ public final class BoundsAnalysis extends ProgramAnalysis<List<BoundsSolver.Resu
         } else {
             report = intra(methods, selected, null);
         }
-        write(report, mode);
+        write(report, mode, witnesses);
         return List.copyOf(report.results());
     }
 
@@ -71,24 +81,43 @@ public final class BoundsAnalysis extends ProgramAnalysis<List<BoundsSolver.Resu
         return new Report(results, details);
     }
 
+    private static List<String> targetClassPath() {
+        var opts = World.get().getOptions();
+        var entries = new LinkedHashSet<String>();
+        if (opts.getAppClassPath() != null) entries.addAll(opts.getAppClassPath());
+        if (opts.getClassPath() != null) entries.addAll(opts.getClassPath());
+        return List.copyOf(entries);
+    }
+
     private static String row(Result r) {
         return String.join("\t", r.method(), Integer.toString(r.line()), Integer.toString(r.statement()),
                 r.kind(), r.array(), r.index(), r.status(), r.lower(), r.relativeUpper(),
                 Integer.toString(r.dimensions()), r.note());
     }
 
-    private void write(Report report, String mode) {
+    private static String witnessRow(Witness witness) {
+        var target = witness.target();
+        var r = target.result();
+        var model = witness.model();
+        return String.join("\t", r.method(), Integer.toString(r.line()), Integer.toString(r.statement()),
+                r.kind(), target.context(), model.entry(), model.inputs(), Integer.toString(model.index()),
+                Integer.toString(model.length()), model.stack(), witness.verification());
+    }
+
+    private void write(Report report, String mode, List<Witness> witnesses) {
         var lines = new ArrayList<String>();
         lines.add(HEADER);
-        int safe = 0, unknown = 0;
+        int safe = 0, unsafe = 0, unknown = 0;
         for (var r : report.results()) {
             if (r.status().equals("SAFE")) safe++;
             if (r.status().equals("UNKNOWN")) unknown++;
+            if (r.status().equals("UNSAFE")) unsafe++;
             lines.add(row(r));
         }
         var file = World.get().getOptions().getOutputFile().toPath().toAbsolutePath();
         String stem = file.getFileName().toString().replaceFirst("\\.tsv$", "");
         var contexts = file.resolveSibling(stem + ".contexts.tsv");
+        var models = file.resolveSibling(stem + ".witnesses.tsv");
         try {
             Files.createDirectories(file.getParent());
             Files.write(file, lines);
@@ -98,11 +127,20 @@ public final class BoundsAnalysis extends ProgramAnalysis<List<BoundsSolver.Resu
                     writer.write(row(d.result()) + "\t" + d.context() + "\n");
                 }
             }
+            // Always replace the sidecar so a rerun cannot expose stale inputs.
+            try (var writer = Files.newBufferedWriter(models)) {
+                writer.write("method\tline\tstmt\taccess\tcontext\tentry\tinputs\tindex\tlength\tstack\tverification\n");
+                for (var w : witnesses) {
+                    writer.write(witnessRow(w));
+                    writer.newLine();
+                }
+            }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-        System.out.printf("bounds %s: %d SAFE, %d UNKNOWN, %d UNREACHABLE -> %s%n",
-                mode, safe, unknown, report.results().size() - safe - unknown, file);
+        System.out.printf("bounds %s: %d SAFE, %d UNSAFE, %d UNKNOWN, %d UNREACHABLE -> %s%n",
+                mode, safe, unsafe, unknown, report.results().size() - safe - unsafe - unknown, file);
+        System.out.println("Witness report: " + models);
         System.out.println("Context report: " + contexts);
     }
 }

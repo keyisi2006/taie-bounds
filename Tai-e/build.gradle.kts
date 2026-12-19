@@ -11,7 +11,28 @@ version = projectVersion
 
 sourceSets.main { java.srcDir("../src/main/java") }
 
+val z3Version = "4.15.4"
+val smtNative = configurations.create("smtNative")
+val smtOs = System.getProperty("os.name").lowercase()
+val smtArch = when (System.getProperty("os.arch").lowercase()) {
+    "amd64", "x86_64" -> "x64"
+    "aarch64", "arm64" -> "arm64"
+    else -> error("JavaSMT requires x64 or arm64")
+}
+val smtExtension = when {
+    smtOs.contains("windows") -> "dll"
+    smtOs.contains("mac") -> "dylib"
+    smtOs.contains("linux") -> "so"
+    else -> error("Unsupported JavaSMT platform: $smtOs")
+}
+val smtNativeDir = layout.buildDirectory.dir("smt-native")
+
 dependencies {
+    implementation("org.sosy-lab:java-smt:6.0.0")
+    implementation("org.sosy-lab:javasmt-solver-z3:$z3Version")
+    for (lib in listOf("libz3", "libz3java")) {
+        add(smtNative.name, "org.sosy-lab:javasmt-solver-z3:$z3Version:$lib-$smtArch@$smtExtension")
+    }
     // Keep the same Guava version for the Soot and FlowDroid runtimes.
     implementation("com.google.guava:guava:33.4.8-jre")
     // Process options
@@ -117,7 +138,14 @@ tasks.register("generateBuildInfo") {
     }
 }
 
+tasks.register<Sync>("prepareSmt") {
+    from(smtNative)
+    into(smtNativeDir)
+    rename("javasmt-solver-z3-.*-(libz3(?:java)?)-$smtArch\\.(.*)", "$1.$2")
+}
+
 tasks.register<Jar>("fatJar", Jar::class) {
+    dependsOn("prepareSmt")
     group = "build"
     description = "Creates a legacy single jar file including Tai-e and all dependencies"
     manifest {

@@ -180,3 +180,9 @@
     entry: auto
     max-contexts: 4096
     closed-world: false
+    smt: true
+    smt-loops: 64
+    smt-depth: 12
+    smt-steps: 20000
+    smt-timeout-ms: 3000
+    smt-verify: false

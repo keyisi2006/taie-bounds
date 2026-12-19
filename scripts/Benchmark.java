@@ -13,6 +13,7 @@ public final class Benchmark {
     public static void main(String[] args) {
         String suite = args[0];
         int warmup = Integer.parseInt(args[3]), samples = Integer.parseInt(args[4]);
+        boolean withSmt = args.length > 5 && args[5].equals("smt");
         if (warmup < 0 || samples < 1) throw new IllegalArgumentException("Invalid number of iterations");
         Main.buildWorld("-cp", args[1], "--input-classes", args[2], "-a", "bounds");
         var methods = World.get().getClassHierarchy().applicationClasses()
@@ -31,6 +32,11 @@ public final class Benchmark {
             var graph = new CallGraph(methods, "auto", false);
             var solver = new BoundsSolver(methods, Dimensions.Mode.FULL, graph, 3, 4096, true);
             var report = solver.solve(null);
+            if (withSmt && report.results().stream().anyMatch(r -> r.status().equals("UNKNOWN"))) {
+                var program = new SymbolicProgram(solver.instances(), methods, 3);
+                var smt = new SmtRefinement(new SmtRefinement.Limits(64, 12, 20000, 3000, false), program);
+                report = smt.refine(report);
+            }
             long duration = System.nanoTime() - start;
             if (i >= 0) {
                 elapsed[i] = duration;
@@ -45,11 +51,23 @@ public final class Benchmark {
         var details = baseline.details();
         String memory = allocator == null ? "n/a" : String.format(Locale.ROOT, "%.2f",
                 allocated[samples / 2] / 1048576.0);
-        System.out.printf(Locale.ROOT, "BENCH %s warmup=%d samples=%d median_ms=%.3f p90_ms=%.3f "
-                        + "allocated_MiB=%s safe=%d/%d safe_contexts=%d/%d%n",
-                suite, warmup, samples, elapsed[samples / 2] / 1e6,
-                elapsed[(int) Math.ceil(samples * 0.9) - 1] / 1e6, memory,
-                results.stream().filter(r -> r.status().equals("SAFE")).count(), results.size(),
-                details.stream().filter(r -> r.result().status().equals("SAFE")).count(), details.size());
+        long safe = results.stream().filter(r -> r.status().equals("SAFE")).count();
+        long unsafe = results.stream().filter(r -> r.status().equals("UNSAFE")).count();
+        long unknown = results.stream().filter(r -> r.status().equals("UNKNOWN")).count();
+        long safeContexts = details.stream().filter(r -> r.result().status().equals("SAFE")).count();
+        if (withSmt) {
+            System.out.printf(Locale.ROOT, "BENCH %s+smt warmup=%d samples=%d median_ms=%.3f p90_ms=%.3f "
+                            + "allocated_MiB=%s safe=%d/%d unsafe=%d/%d unknown=%d/%d safe_contexts=%d/%d%n",
+                    suite, warmup, samples, elapsed[samples / 2] / 1e6,
+                    elapsed[(int) Math.ceil(samples * 0.9) - 1] / 1e6, memory,
+                    safe, results.size(), unsafe, results.size(), unknown, results.size(),
+                    safeContexts, details.size());
+        } else {
+            System.out.printf(Locale.ROOT, "BENCH %s warmup=%d samples=%d median_ms=%.3f p90_ms=%.3f "
+                            + "allocated_MiB=%s safe=%d/%d safe_contexts=%d/%d%n",
+                    suite, warmup, samples, elapsed[samples / 2] / 1e6,
+                    elapsed[(int) Math.ceil(samples * 0.9) - 1] / 1e6, memory,
+                    safe, results.size(), safeContexts, details.size());
+        }
     }
 }

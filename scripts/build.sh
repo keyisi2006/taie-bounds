@@ -13,6 +13,7 @@ if [[ -f /.dockerenv && ${BOUNDS_STAGE:-1} == 1 ]]; then
     bash gradlew "$@" fatJar
     mkdir -p "$root/Tai-e/build"
     cp build/tai-e-all-*.jar "$root/Tai-e/build/"
+    cp -R build/smt-native "$root/Tai-e/build/"
 else
     cd Tai-e
     bash gradlew "$@" fatJar

@@ -4,9 +4,10 @@ set -euo pipefail
 jar=$1
 mkdir -p build/reports build/checks
 javac --release 17 -encoding UTF-8 -proc:none -cp "build/examples:$jar" -d build/checks tests/*.java
+# Preserve the independent precision assertions for the two abstract stages.
 for mode in interval octagon scales no-stride full; do
     java -jar "$jar" -cp build/examples --input-classes BoundsDesign,EdgeCases \
-        -a "bounds=mode:$mode" --output "build/reports/$mode.tsv" > "build/reports/$mode.log"
+        -a "bounds=mode:$mode;smt:false" --output "build/reports/$mode.tsv" > "build/reports/$mode.log"
     grep '^bounds ' "build/reports/$mode.log"
 done
 java -ea -cp "build/examples:build/checks:$jar" Regression build/reports
@@ -15,7 +16,7 @@ java -ea -cp "build/examples:build/checks:$jar" Regression build/reports
 report() {
     local name=$1 input=$2 options=$3
     java -jar "$jar" -cp build/examples --input-classes "$input" \
-        -a "bounds=$options" --output "build/reports/$name.tsv" > "build/reports/$name.log"
+        -a "bounds=$options;smt:false" --output "build/reports/$name.tsv" > "build/reports/$name.log"
     grep '^bounds ' "build/reports/$name.log"
 }
 cases=$2
@@ -68,3 +69,28 @@ javac --release 17 -g -cp build/examples -d build/examples build/ContextStress.j
 report pointer-stress ContextStress,IntQueue 'k:3'
 report stress-merged ContextStress,IntQueue 'k:0'
 java -ea -cp "build/examples:build/checks:$jar" PointerRegression build/reports
+
+# Stage 3: bounded bitvector symbolic execution, completeness and isolated JVM replay.
+smt_native="$(dirname "$jar")/smt-native"
+smt_report() {
+    local name=$1 input=$2 options=$3
+    java -Djava.library.path="$smt_native" -jar "$jar" -cp build/examples --input-classes "$input" \
+        -a "bounds=$options" --output "build/reports/$name.tsv" > "build/reports/$name.log"
+    grep '^bounds ' "build/reports/$name.log"
+}
+smt_report smt-cases SmtCases 'smt:true;smt-verify:true'
+# Verify automatic discovery of smt-native next to the JAR without -Djava.library.path.
+java -jar "$jar" -cp build/examples --input-classes SmtCases \
+    -a 'bounds=smt:true;smt-verify:true' --output build/reports/smt-cases-autoload.tsv > build/reports/smt-cases-autoload.log
+grep '^bounds ' build/reports/smt-cases-autoload.log
+smt_report smt-cases-tight SmtCases 'smt:true;smt-loops:1;smt-depth:2'
+smt_report smt-cases-steps SmtCases 'smt:true;smt-steps:5'
+smt_report smt-design BoundsDesign,EdgeCases 'smt:true;smt-verify:true'
+smt_report smt-interval BoundsDesign 'mode:interval;smt:true;smt-loops:32;smt-timeout-ms:1500'
+smt_report smt-inter "$cases" 'smt:true;smt-verify:true'
+smt_report smt-inter-k0 "$cases" 'k:0;smt:true'
+smt_report smt-fields "$fields" 'smt:true;smt-verify:true'
+smt_report smt-pointers "$pointers" 'smt:true;smt-verify:true'
+smt_report smt-pointers-open "$pointers" 'entry:A.push;smt:true'
+java -ea -cp "build/examples:build/checks:$jar" SmtRegression build/reports
+java -cp "$jar" bounds.WitnessReplay build/examples build/reports/smt-design.witnesses.tsv
