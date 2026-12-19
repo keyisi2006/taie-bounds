@@ -3,7 +3,7 @@ package bounds;
 import pascal.taie.ir.exp.*;
 import pascal.taie.ir.stmt.New;
 import pascal.taie.language.classes.JField;
-import pascal.taie.language.type.ClassType;
+import pascal.taie.language.type.ReferenceType;
 
 import java.util.*;
 
@@ -15,10 +15,9 @@ import java.util.*;
 final class PointsTo {
     private PointsTo() {}
 
-    record Obj(New site, Var parameter) {
-        static final Obj UNKNOWN = new Obj(null, null);
-        static Obj allocated(New site) { return new Obj(site, null); }
-        static Obj external(Var param) { return new Obj(null, param); }
+    // id is a dense, analysis-local index (one per allocation site or external root).
+    record Obj(New site, Var parameter, int id) {
+        static final Obj UNKNOWN = new Obj(null, null, -1);
         boolean input() { return parameter != null; }
     }
 
@@ -35,10 +34,12 @@ final class PointsTo {
     // A summary, when demanded, also includes the values of older instances.
     record InstanceField(Obj object, JField field, boolean summary) implements HeapLoc {}
 
-    enum Count {
-        ZERO, ONE, MANY;
-        Count increment() { return this == ZERO ? ONE : MANY; }
-        Count join(Count other) { return ordinal() >= other.ordinal() ? this : other; }
+    enum Count { ZERO, ONE, MANY }
+
+    private static boolean union(BitSet dest, BitSet src) {
+        int before = dest.cardinality();
+        dest.or(src);
+        return before != dest.cardinality();
     }
 
     // A must fact in addition to the may set: every represented reference, if
@@ -47,21 +48,30 @@ final class PointsTo {
     // non-null site in a may-set need not identify a formal on every path.
     record Refs(Set<Obj> objects, boolean latest, boolean nullable) {
         static final Refs TOP = new Refs(Set.of(Obj.UNKNOWN), false, true);
+        // Arrays need no allocation-site identity here, but a freshly created
+        // array cannot cause a null dereference on its next use.
+        static final Refs NON_NULL = new Refs(Set.of(Obj.UNKNOWN), false, false);
         static final Refs NULL = new Refs(Set.of(), true, true);
 
         static Refs of(Obj obj) { return new Refs(Set.of(obj), true, false); }
         boolean unknown() { return objects.contains(Obj.UNKNOWN); }
 
+        Refs nonNull() {
+            return objects.isEmpty() ? NON_NULL : new Refs(objects, latest, false);
+        }
+
         Refs join(Refs other) {
             if (equals(other)) return this;
-            if (unknown() || other.unknown()) return TOP;
+            if (unknown() || other.unknown()) return nullable || other.nullable ? TOP : NON_NULL;
             var union = new LinkedHashSet<>(objects);
             union.addAll(other.objects);
             return new Refs(Collections.unmodifiableSet(union), latest && other.latest, nullable || other.nullable);
         }
 
-        Refs retire(Set<Obj> allocated) {
-            return latest && !Collections.disjoint(objects, allocated) ? new Refs(objects, false, nullable) : this;
+        Refs retire(BitSet allocated) {
+            if (latest) for (Obj obj : objects)
+                if (allocated.get(obj.id)) return new Refs(objects, false, nullable);
+            return this;
         }
     }
 
@@ -98,16 +108,18 @@ final class PointsTo {
      * Counts, in contrast, start at zero and count allocations along paths. */
     static final class State {
         final Map<Loc, Refs> refs = new LinkedHashMap<>();
-        final Map<Obj, Count> allocations = new LinkedHashMap<>();
-        final Set<Obj> allocatedHere = new LinkedHashSet<>();
-        boolean exceptional;
+        // ZERO, ONE, MANY encoded as two monotone sets. Both kinds of return
+        // need the exact sites allocated since entry, even on a throwing path.
+        final BitSet allocated = new BitSet();
+        final BitSet repeated = new BitSet();
+        final BitSet allocatedHere = new BitSet();
 
         State copy() {
             var copy = new State();
             copy.refs.putAll(refs);
-            copy.allocations.putAll(allocations);
-            copy.allocatedHere.addAll(allocatedHere);
-            copy.exceptional = exceptional;
+            copy.allocated.or(allocated);
+            copy.repeated.or(repeated);
+            copy.allocatedHere.or(allocatedHere);
             return copy;
         }
 
@@ -116,13 +128,13 @@ final class PointsTo {
             refs.forEach((loc, value) -> {
                 if (loc instanceof HeapLoc) heap.refs.put(loc, value);
             });
-            heap.allocations.putAll(allocations);
-            heap.exceptional = exceptional;
+            heap.allocated.or(allocated);
+            heap.repeated.or(repeated);
             return heap;
         }
 
         Count count(Obj obj) {
-            return exceptional ? Count.MANY : allocations.getOrDefault(obj, Count.ZERO);
+            return repeated.get(obj.id) ? Count.MANY : allocated.get(obj.id) ? Count.ONE : Count.ZERO;
         }
 
         Refs read(Loc loc) { return refs.getOrDefault(loc, Refs.TOP); }
@@ -133,16 +145,15 @@ final class PointsTo {
         }
 
         void write(Loc loc, Refs value) {
-            if (value.unknown()) refs.remove(loc);
+            if (value.unknown() && value.nullable) refs.remove(loc);
             else refs.put(loc, value);
         }
 
         void set(Var var, Refs value) { write(new Local(var), value); }
 
-        void parameter(Var var, boolean nullable) {
-            Obj obj = Obj.external(var);
-            allocations.put(obj, Count.ONE);
-            set(var, new Refs(Set.of(obj), true, nullable));
+        void parameter(Obj obj, boolean nullable) {
+            allocated.set(obj.id);
+            set(obj.parameter, new Refs(Set.of(obj), true, nullable));
         }
 
         Access access(FieldAccess field, JField declaration) {
@@ -177,25 +188,26 @@ final class PointsTo {
                 if (!(entry.getKey() instanceof HeapLoc loc) || !access.mayWrite(loc) || access.strong(loc))
                     continue;
                 var joined = entry.getValue().join(value);
-                if (joined.unknown()) it.remove();
+                if (joined.unknown() && joined.nullable) it.remove();
                 else entry.setValue(joined);
             }
             for (var loc : access.locations) if (access.strong(loc)) write(loc, value);
         }
 
-        void allocate(New site) {
-            Obj obj = Obj.allocated(site);
+        void allocate(Obj obj) {
+            New site = obj.site;
             Count old = count(obj);
-            allocations.put(obj, old.increment());
-            allocatedHere.add(obj);
+            allocated.set(obj.id);
+            allocatedHere.set(obj.id);
             if (old != Count.ZERO) {
-                Set<Obj> retired = Set.of(obj);
-                refs.replaceAll((loc, value) -> value.retire(retired));
+                repeated.set(obj.id);
+                refs.replaceAll((loc, value) -> value.latest && value.objects.contains(obj)
+                        ? new Refs(value.objects, false, value.nullable) : value);
             }
             var type = ((NewInstance) site.getRValue()).getType();
             for (var c = type.getJClass(); c != null; c = c.getSuperClass()) {
                 for (JField f : c.getDeclaredFields()) {
-                    if (f.isStatic() || !(f.getType() instanceof ClassType)) continue;
+                    if (f.isStatic() || !(f.getType() instanceof ReferenceType)) continue;
                     write(new InstanceField(obj, f, false), Refs.NULL);
                     if (old == Count.ZERO) write(new InstanceField(obj, f, true), Refs.NULL);
                 }
@@ -211,28 +223,30 @@ final class PointsTo {
             State result = exit.heap();
             // Restore only objects that existed here or can be created by the
             // call. Another caller's allocation cannot appear on this return.
-            if (!result.exceptional) {
-                result.allocations.keySet().removeIf(o ->
-                        !allocations.containsKey(o) && !exit.allocatedHere.contains(o));
-                allocations.forEach((o, count) -> result.allocations.merge(o, count, Count::join));
-                result.refs.keySet().removeIf(loc -> loc instanceof InstanceField f
-                        && !result.allocations.containsKey(f.object));
-                result.refs.replaceAll((loc, value) -> result.visible(value));
-            }
-            result.allocatedHere.addAll(allocatedHere);
-            result.allocatedHere.addAll(exit.allocatedHere);
+            result.allocated.and(exit.allocatedHere);
+            result.allocated.or(allocated);
+            result.repeated.and(result.allocated);
+            result.repeated.or(repeated);
+            result.refs.keySet().removeIf(loc -> loc instanceof InstanceField f
+                    && !result.allocated.get(f.object.id));
+            result.refs.replaceAll((loc, value) -> result.visible(value));
+            result.allocatedHere.or(allocatedHere);
+            result.allocatedHere.or(exit.allocatedHere);
             refs.forEach((loc, value) -> {
-                if (loc instanceof Local) result.write(loc, exit.exceptional
-                        ? new Refs(value.objects, false, value.nullable) : value.retire(exit.allocatedHere));
+                if (loc instanceof Local) result.write(loc, value.retire(exit.allocatedHere));
             });
             return result;
         }
 
         Refs visible(Refs value) {
-            if (exceptional || value.unknown() || allocations.keySet().containsAll(value.objects)) return value;
-            var retained = new LinkedHashSet<>(value.objects);
-            retained.retainAll(allocations.keySet());
-            return new Refs(Collections.unmodifiableSet(retained), value.latest, value.nullable);
+            if (!value.unknown()) for (Obj obj : value.objects) {
+                if (!allocated.get(obj.id)) {
+                    var retained = new LinkedHashSet<>(value.objects);
+                    retained.removeIf(o -> !allocated.get(o.id));
+                    return new Refs(Collections.unmodifiableSet(retained), value.latest, value.nullable);
+                }
+            }
+            return value;
         }
 
         private boolean absent(Loc loc) {
@@ -248,7 +262,7 @@ final class PointsTo {
                 if (other.absent(e.getKey())) continue;
                 Refs joined = e.getValue().join(other.read(e.getKey()));
                 if (!joined.equals(e.getValue())) {
-                    if (joined.unknown()) it.remove();
+                    if (joined.unknown() && joined.nullable) it.remove();
                     else e.setValue(joined);
                     changed = true;
                 }
@@ -256,18 +270,9 @@ final class PointsTo {
             for (var e : other.refs.entrySet()) {
                 if (absent(e.getKey()) && refs.putIfAbsent(e.getKey(), e.getValue()) == null) changed = true;
             }
-            for (var e : other.allocations.entrySet()) {
-                Count joined = count(e.getKey()).join(e.getValue());
-                if (joined != count(e.getKey())) {
-                    allocations.put(e.getKey(), joined);
-                    changed = true;
-                }
-            }
-            if (!exceptional && other.exceptional) {
-                exceptional = true;
-                changed = true;
-            }
-            changed |= allocatedHere.addAll(other.allocatedHere);
+            changed |= union(allocated, other.allocated);
+            changed |= union(repeated, other.repeated);
+            changed |= union(allocatedHere, other.allocatedHere);
             return changed;
         }
     }

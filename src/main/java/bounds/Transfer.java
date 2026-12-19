@@ -8,11 +8,50 @@ import pascal.taie.language.type.ArrayType;
 import static bounds.Dimensions.*;
 import static bounds.Octagon.Range;
 
-/** Normal-flow semantics. Integer arithmetic is checked before creating any affine alias. */
+/** Normal and failing transfers. A failed assignment leaves the old target intact. */
 final class Transfer {
     private final Dimensions dims;
 
     Transfer(Dimensions dims) { this.dims = dims; }
+
+    Octagon failure(Stmt stmt, ExceptionFlow.Kind kind, Octagon in) {
+        if (!kind.exact()) {
+            // An opaque call may have executed an arbitrary prefix. Its result
+            // and any rebindings of the assignment target have not happened.
+            return stmt instanceof Invoke && kind.equals(ExceptionFlow.any()) ? in.havoc() : in;
+        }
+        return switch (kind.type().getName()) {
+            case "java.lang.ArithmeticException" -> {
+                if (!(stmt instanceof Binary b)) yield in;
+                var divisor = ((ArithmeticExp) b.getRValue()).getOperand2();
+                yield integer(divisor) ? in.restrictTo(divisor, new Range(0, 0)) : in;
+            }
+            case "java.lang.NegativeArraySizeException" -> {
+                if (!(stmt instanceof New n)) yield in;
+                var sizes = n.getRValue() instanceof NewMultiArray m
+                        ? m.getLengths() : java.util.List.of(((NewArray) n.getRValue()).getLength());
+                Octagon failed = null;
+                for (Var size : sizes) {
+                    var neg = in.restrictTo(size, new Range(Integer.MIN_VALUE, -1));
+                    failed = failed == null ? neg : failed.join(neg);
+                }
+                yield failed;
+            }
+            case "java.lang.ArrayIndexOutOfBoundsException" -> {
+                var a = access(stmt);
+                if (a == null) yield in;
+                var negative = in.restrictTo(a.getIndex(), new Range(Integer.MIN_VALUE, -1));
+                var high = in.copy();
+                high = high.assume(a.getBase(), 1, a.getIndex(), 0) ? high.close() : null;
+                yield negative == null ? high : negative.join(high);
+            }
+            case "java.lang.ArrayStoreException" -> {
+                var a = access(stmt);
+                yield a == null ? in : in.afterAccess(a.getIndex(), a.getBase());
+            }
+            default -> in;
+        };
+    }
 
     Octagon statement(Stmt stmt, Octagon in) {
         var heap = dims.heap;
@@ -38,7 +77,13 @@ final class Transfer {
         RValue rhs = def.getRValue();
         if (lhs.getType() instanceof ArrayType) {
             if (rhs instanceof NewArray a) return allocate(in, lhs, a.getLength());
-            if (rhs instanceof NewMultiArray a) return allocate(in, lhs, a.getLength(0));
+            if (rhs instanceof NewMultiArray a) {
+                for (Var size : a.getLengths()) {
+                    in = in.restrictTo(size, Range.LENGTH);
+                    if (in == null) return null;
+                }
+                return copy(in, lhs, a.getLength(0));
+            }
             if (rhs instanceof Var v && v.getType() instanceof ArrayType) return copy(in, lhs, v);
             if (rhs instanceof CastExp c && c.getValue().getType() instanceof ArrayType)
                 return copy(in, lhs, c.getValue());

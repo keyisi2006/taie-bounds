@@ -16,12 +16,12 @@ final class CallBinding {
     private final List<Binding> beforeCall = new ArrayList<>();
     private final List<Binding> afterCall = new ArrayList<>();
     private final Set<Var> writes = new HashSet<>();
+    private final Set<Var> heapWrites;
     private final Var result;
     private final FieldFlow fields;
 
     CallBinding(Dimensions caller, Invoke site, Dimensions callee, PointerAnalysis.Target edge) {
         result = site.getResult();
-        if (result != null) writes.add(result);
         var ir = callee.heap.owner.cfg.getIR();
         List<Var> args = site.getInvokeExp().getArgs();
         for (int i = 0; i < args.size(); i++) {
@@ -32,7 +32,6 @@ final class CallBinding {
         }
         var paths = caller.heap.paths;
         writes.addAll(paths.clobbers.getOrDefault(site, Set.of()));
-        for (var update : paths.updates.getOrDefault(site, List.of())) writes.add(update.target());
         fields = paths.flow(site, edge.owner());
         inputs.addAll(fields.entry.bindings);
         for (var binding : fields.entry.bindings) {
@@ -53,6 +52,11 @@ final class CallBinding {
             }
             afterCall.add(new Binding(field, local));
         });
+        heapWrites = result == null ? writes : Set.copyOf(writes);
+        if (result != null) {
+            writes.add(result);
+            for (var update : paths.updates.getOrDefault(site, List.of())) writes.add(update.target());
+        }
     }
 
     private static boolean compatible(Var a, Var b) {
@@ -62,6 +66,12 @@ final class CallBinding {
 
     Octagon arguments(Octagon before, Octagon initial) {
         return fields.entry.restrict(before, initial.importFacts(before, inputs));
+    }
+
+    // Exceptional return keeps the pre-call local (including its old paths),
+    // but applies the heap and parameter effects accumulated up to the throw.
+    Octagon unwind(Octagon before, Octagon exit) {
+        return before.resume(exit, beforeCall, afterCall, heapWrites);
     }
 
     Octagon resume(Octagon before, Return ret, Octagon exit) {

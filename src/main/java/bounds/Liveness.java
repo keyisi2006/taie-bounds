@@ -10,6 +10,7 @@ import java.util.*;
 final class Liveness {
     private final Map<Stmt, Layout> inputs = new HashMap<>();
     private final Map<Stmt, Layout> transfers = new HashMap<>();
+    final Layout abruptExit;
     long cells;
     int peak;
     boolean truncated;
@@ -20,6 +21,9 @@ final class Liveness {
         BitSet pathBits = new BitSet();
         paths.variables().forEach(v -> include(pathBits, plan, v));
         BitSet pinned = pinned(plan, pathBits);
+        var exceptions = plan.heap.owner.exceptions;
+        BitSet exports = (BitSet) pinned.clone();
+        paths.snapshots.forEach(v -> include(exports, plan, v));
         Map<Stmt, BitSet> live = new HashMap<>();
         var order = new ArrayList<Stmt>();
         for (Stmt s : cfg) {
@@ -50,6 +54,10 @@ final class Liveness {
                     if (!change.weak()) out.clear(i);
                     if (change.source() != null) include(out, plan, change.source());
                 }
+                // A failed definition has not overwritten its old target.
+                // Account for handler demand only after normal-edge kills.
+                for (Stmt handler : exceptions.handlers(s)) out.or(live.get(handler));
+                if (exceptions.escaping().contains(s)) out.or(exports);
                 out.andNot(live.get(s));
                 if (!out.isEmpty()) {
                     live.get(s).or(out);
@@ -69,10 +77,13 @@ final class Liveness {
                 int base = plan.index(d.var());
                 if (d.factor() == 1 || !pathBits.get(base)) continue;
                 pathBits.set(i);
+                if (exports.get(base)) exports.set(i);
                 for (BitSet bits : live.values()) if (bits.get(base)) bits.set(i);
             }
         }
 
+        abruptExit = exceptions.escaping().isEmpty() ? null : new Layout(plan, exports);
+        if (abruptExit != null && exports.cardinality() > Layout.MAX_DIMS) truncated = true;
         Map<BitSet, Layout> layouts = new HashMap<>();
         for (Stmt s : order) {
             if (s == cfg.getExit()) continue;
@@ -93,6 +104,8 @@ final class Liveness {
                 // A load, call or store may establish a new path on its way out.
                 BitSet generated = new BitSet();
                 for (Stmt next : cfg.getSuccsOf(s)) generated.or(live.get(next));
+                for (Stmt handler : exceptions.handlers(s)) generated.or(live.get(handler));
+                if (exceptions.escaping().contains(s)) generated.or(exports);
                 generated.and(pathBits);
                 generated.andNot(bits);
                 if (!generated.isEmpty()) {
@@ -128,11 +141,12 @@ final class Liveness {
                 Var read = paths.reads.get(s);
                 if (read != null) include(out, plan, read);
                 for (Var v : paths.generated.getOrDefault(s, Set.of())) include(out, plan, v);
-                for (Stmt next : cfg.getSuccsOf(s)) {
-                    BitSet in = available.get(next);
-                    int old = in.cardinality();
-                    in.or(out);
-                    if (in.cardinality() != old) changed = true;
+                for (Stmt next : cfg.getSuccsOf(s)) changed |= union(available.get(next), out);
+                for (Stmt handler : plan.heap.owner.exceptions.handlers(s)) {
+                    BitSet failed = (BitSet) available.get(s).clone();
+                    // A call can write fields before throwing, but cannot return a result.
+                    for (Var v : paths.generated.getOrDefault(s, Set.of())) include(failed, plan, v);
+                    changed |= union(available.get(handler), failed);
                 }
             }
         } while (changed);
@@ -141,6 +155,12 @@ final class Liveness {
             inactive.andNot(available.get(s));
             live.get(s).andNot(inactive);
         }
+    }
+
+    private static boolean union(BitSet dest, BitSet source) {
+        int old = dest.cardinality();
+        dest.or(source);
+        return old != dest.cardinality();
     }
 
     Layout input(Stmt s) { return inputs.get(s); }

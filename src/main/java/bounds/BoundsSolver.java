@@ -12,6 +12,7 @@ import java.util.*;
 import java.util.stream.Collectors;
 
 import static bounds.PointerAnalysis.Instance;
+import static bounds.ExceptionFlow.Kind;
 
 /** One worklist over (method, suffix of call sites, statement). Null facts mean bottom. */
 final class BoundsSolver {
@@ -85,6 +86,7 @@ final class BoundsSolver {
         // javac often funnels true/false or ternary values into one Return.
         // A separate slot per incoming edge retains the alternatives.
         final Map<CFGEdge<Stmt>, Slot> exits = new LinkedHashMap<>();
+        final Map<Kind, Slot> failures = new LinkedHashMap<>();
         final List<Link> callers = new ArrayList<>();
         final Map<Invoke, List<Link>> calls = new HashMap<>();
         int remaining;
@@ -198,6 +200,7 @@ final class BoundsSolver {
                             link.binding.arguments(f.at(call), target.initial()));
                 }
             }
+            propagateFailures(f, p.stmt);
             Stmt tail = f.body.branchAt.getOrDefault(p.stmt, p.stmt);
             for (CFGEdge<Stmt> e : f.body.cfg.getOutEdgesOf(tail)) {
                 if (e.target() == f.body.cfg.getExit()) continue;
@@ -232,18 +235,44 @@ final class BoundsSolver {
     private void offer(Frame f, Stmt s, Octagon incoming) {
         if (incoming == null) return;
         Slot slot = f.in.computeIfAbsent(s, ignored -> new Slot());
-        boolean first = slot.fact == null;
         boolean entry = s == f.body.cfg.getEntry();
         int delay = f.dims.headers.contains(s) ? 1
-                : entry && f.body.recursive ? 3 : Integer.MAX_VALUE;
+                : entry && f.body.recursive || f.body.handlers.contains(s) ? 3 : Integer.MAX_VALUE;
         if (!slot.update(incoming, delay)) return;
         enqueue(new Point(f, s));
-        if (first && entry) {
-            // Normal CFGs omit exceptional edges. Seed handlers independently of
-            // the normal predecessor facts, including after a nonreturning call.
-            for (Stmt handler : f.body.handlers)
-                offer(f, handler, Octagon.top(f.live.input(handler)).havoc());
+    }
+
+    // Handle pre-instruction failures separately from post-effect failures of
+    // callees. In particular, an invocation can throw without ever returning.
+    private void propagateFailures(Frame f, Stmt s) {
+        var flow = f.instance.exceptions;
+        if (flow.handlers(s).isEmpty() && !flow.escaping().contains(s)) return;
+        Octagon before = f.at(s).relayout(f.live.transfer(s));
+        for (Kind kind : flow.local(s))
+            raise(f, s, kind, f.transfer.failure(s, kind, before));
+        if (s instanceof Invoke call) {
+            for (Link link : f.calls.getOrDefault(call, List.of())) {
+                for (var e : link.target.failures.entrySet()) {
+                    if (flow.route(s, e.getKey()) == null || e.getValue().fact == null) continue;
+                    raise(f, s, e.getKey(), link.binding.unwind(before, e.getValue().fact));
+                }
+            }
         }
+    }
+
+    private void raise(Frame f, Stmt site, Kind kind, Octagon state) {
+        if (state == null) return;
+        var route = f.instance.exceptions.route(site, kind);
+        for (Catch handler : route.handlers())
+            offer(f, handler, state.relayout(f.live.input(handler)));
+        if (!route.escapes()) return;
+        Slot slot = f.failures.computeIfAbsent(kind, ignored -> {
+            long n = 2L * f.live.abruptExit.size();
+            if ((cells += n * n) > 24_000_000L) throw new Budget("matrix-budget");
+            return new Slot();
+        });
+        if (slot.update(state.relayout(f.live.abruptExit), f.body.recursive ? 3 : Integer.MAX_VALUE))
+            for (Link link : f.callers) enqueue(link.site);
     }
 
     private List<Link> connect(Point site, Invoke call) {
@@ -304,6 +333,8 @@ final class BoundsSolver {
             f.in.get(entry).refine(input);
         }
         for (Stmt s : f.body.cfg.getIR()) {
+            // A normal predecessor alone cannot narrow a handler. Keep the
+            // sound ascending fixpoint at exceptional entries and exits.
             if (f.body.handlers.contains(s) || !f.in.containsKey(s)) continue;
             Octagon pred = null;
             for (CFGEdge<Stmt> e : f.body.cfg.getInEdgesOf(s)) {

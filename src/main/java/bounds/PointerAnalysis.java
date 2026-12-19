@@ -9,9 +9,11 @@ import pascal.taie.language.classes.JMethod;
 import pascal.taie.language.type.ArrayType;
 import pascal.taie.language.type.ClassType;
 import pascal.taie.language.type.IntType;
+import pascal.taie.language.type.ReferenceType;
 
 import java.util.*;
 
+import static bounds.ExceptionFlow.Kind;
 import static bounds.PointsTo.*;
 
 /**
@@ -24,22 +26,22 @@ final class PointerAnalysis {
     private record Node(Instance owner, Stmt stmt) {}
     // A merged callee may see allocations from many unrelated callers. Keep
     // each edge's own input footprint for numeric projection and pruning.
-    record Target(Instance owner, Map<Var, Obj> exact, Set<Obj> allocated, boolean exceptional) {
+    record Target(Instance owner, Map<Var, Obj> exact, BitSet allocated) {
         // On return the same site might denote a new object. Never export a
         // path on the old instance as the latest instance's field in that case.
         Obj retained(Var formal) {
             Obj obj = exact.get(formal);
-            return obj == null || owner.exceptionalExit || owner.created.contains(obj) ? null : obj;
+            return obj == null || owner.created.get(obj.id()) ? null : obj;
         }
 
         boolean input(HeapLoc loc) {
-            return exceptional || loc instanceof StaticField
-                    || allocated.contains(((InstanceField) loc).object());
+            return loc instanceof StaticField
+                    || allocated.get(((InstanceField) loc).object().id());
         }
 
         boolean output(HeapLoc loc) {
-            return input(loc) || owner.exceptionalExit
-                    || owner.created.contains(((InstanceField) loc).object());
+            return input(loc)
+                    || owner.created.get(((InstanceField) loc).object().id());
         }
     }
     record Calls(List<Target> targets, boolean opaque) {}
@@ -52,15 +54,15 @@ final class PointerAnalysis {
         final Map<Invoke, Calls> calls = new LinkedHashMap<>();
         final Map<FieldStmt<?, ?>, Access> accesses = new LinkedHashMap<>();
         final Set<New> repeated = new HashSet<>();
-        final Set<Obj> incoming = new HashSet<>();
-        final Set<Obj> created = new HashSet<>();
-        boolean exceptionalEntry;
-        boolean exceptionalExit;
+        final BitSet incoming = new BitSet();
+        final BitSet created = new BitSet();
+        final ExceptionFlow exceptions;
         boolean root;
 
         Instance(CFG<Stmt> cfg, List<Invoke> context, Set<Stmt> barriers, JavaModel model) {
             this.model = model;
             this.cfg = cfg;
+            exceptions = new ExceptionFlow(cfg.getIR().getExceptionEntries());
             this.context = context;
             this.barriers = barriers;
         }
@@ -76,10 +78,12 @@ final class PointerAnalysis {
         boolean input(HeapLoc loc) {
             if (loc instanceof StaticField) return true;
             Obj obj = ((InstanceField) loc).object();
-            return exceptionalEntry || incoming.contains(obj);
+            return incoming.get(obj.id());
         }
     }
 
+    private int nextId;
+    private final Map<New, Obj> objects = new HashMap<>();
     private final Map<JMethod, CFG<Stmt>> cfgs;
     private final Map<JMethod, Set<Stmt>> barriers = new HashMap<>();
     private final JavaModel model;
@@ -88,6 +92,7 @@ final class PointerAnalysis {
     private final int limit;
     private final Map<MethodInstance, Instance> instances = new LinkedHashMap<>();
     private final Map<Node, State> inStates = new HashMap<>();
+    private final Map<Instance, Map<Kind, State>> thrown = new HashMap<>();
     private final Map<Instance, State> returns = new HashMap<>();
     private final Map<Instance, Set<Node>> callers = new HashMap<>();
     private final Deque<Node> worklist = new ArrayDeque<>();
@@ -112,7 +117,7 @@ final class PointerAnalysis {
     // a single non-null alternative in the may-set cannot eliminate null.
     Access bindingAccess(Instance owner, Stmt site, Var base, JField field) {
         State state = inStates.get(new Node(owner, site));
-        if (state == null || state.exceptional || state.read(base).nullable())
+        if (state == null || state.read(base).nullable())
             return new Access(field, List.of());
         return state.access(base, field);
     }
@@ -124,9 +129,9 @@ final class PointerAnalysis {
             root.root = true;
             State entry = new State();
             var ir = method.getIR();
-            if (ir.getThis() != null) entry.parameter(ir.getThis(), false);
+            if (ir.getThis() != null) entry.parameter(new Obj(null, ir.getThis(), nextId++), false);
             for (Var p : ir.getParams()) {
-                if (p.getType() instanceof ClassType) entry.parameter(p, true);
+                if (p.getType() instanceof ClassType) entry.parameter(new Obj(null, p, nextId++), true);
             }
             offer(new Node(root, root.cfg.getEntry()), entry);
         }
@@ -141,8 +146,26 @@ final class PointerAnalysis {
                 input.invalidateHeap();
             }
             if (s instanceof Return ret) {
-                publishReturn(owner, input, ret.getValue());
+                Refs result = ret.getValue() != null && ret.getValue().getType() instanceof ReferenceType
+                        ? input.read(ret.getValue()) : Refs.TOP;
+                publish(owner, input, result, null);
                 continue;
+            }
+            if (s instanceof Throw t) {
+                if (owner.exceptions.needed()) explicit(node, input, t.getExceptionRef());
+                continue;
+            }
+            Var base = ExceptionFlow.dereferenced(s);
+            boolean nullable = base != null && input.read(base).nullable();
+            if (owner.exceptions.needed()) {
+                for (Kind kind : ExceptionFlow.implicit(s, nullable, owner.barriers.contains(s)))
+                    raise(node, input, kind, Refs.NON_NULL, true);
+            }
+            // A dereference can enter its normal transfer (or a callee)
+            // only with a non-null receiver. A failing access keeps the input.
+            if (nullable && !base.isConst()) {
+                input = input.copy();
+                input.set(base, input.read(base).nonNull());
             }
             State output = transfer(node, input);
             if (output == null) continue;
@@ -152,13 +175,11 @@ final class PointerAnalysis {
         }
         for (var owner : instances.values()) {
             State entry = inStates.get(new Node(owner, owner.cfg.getEntry()));
-            owner.incoming.addAll(entry.allocations.keySet());
-            owner.exceptionalEntry = entry.exceptional;
+            owner.incoming.or(entry.allocated);
             State exit = returns.get(owner);
-            if (exit != null) {
-                owner.created.addAll(exit.allocatedHere);
-                owner.exceptionalExit = exit.exceptional;
-            }
+            if (exit != null) owner.created.or(exit.allocatedHere);
+            for (State abrupt : thrown.getOrDefault(owner, Map.of()).values())
+                owner.created.or(abrupt.allocatedHere);
         }
         return List.copyOf(instances.values());
     }
@@ -172,11 +193,6 @@ final class PointerAnalysis {
         owner = new Instance(cfg, context,
                 barriers.computeIfAbsent(method, ignored -> ClassInitialization.barriers(cfg)), model);
         instances.put(key, owner);
-        for (var e : method.getIR().getExceptionEntries()) {
-            var state = new State();
-            state.exceptional = true;
-            offer(new Node(owner, e.handler()), state);
-        }
         return owner;
     }
 
@@ -195,26 +211,53 @@ final class PointerAnalysis {
             state = merged;
         }
         inStates.put(node, state);
-        enqueue(node);
+        // Discover new code before repeatedly circulating partial allocation
+        // sets through already visited loops and shared call contexts.
+        if (previous == null && queued.add(node)) worklist.addFirst(node);
+        else enqueue(node);
     }
 
-    private void publishReturn(Instance owner, State state, Var result) {
+    private void publish(Instance owner, State state, Refs value, Kind kind) {
         State summary = state.heap();
-        summary.allocatedHere.addAll(state.allocatedHere);
-        if (result != null && result.getType() instanceof ClassType)
-            summary.write(ReturnValue.INSTANCE, state.read(result));
-        State previous = returns.putIfAbsent(owner, summary);
+        summary.allocatedHere.or(state.allocatedHere);
+        // The two exit maps never mix return values and thrown references.
+        summary.write(ReturnValue.INSTANCE, value);
+        State previous = kind == null ? returns.putIfAbsent(owner, summary)
+                : thrown.computeIfAbsent(owner, ignored -> new LinkedHashMap<>()).putIfAbsent(kind, summary);
         if (previous == null || previous.join(summary))
             callers.getOrDefault(owner, Set.of()).forEach(this::enqueue);
     }
 
+    private void explicit(Node node, State in, Var operand) {
+        Refs refs = in.read(operand);
+        if (refs.nullable()) raise(node, in, Kind.known("NullPointerException"), Refs.NON_NULL, true);
+        for (Obj obj : refs.objects()) {
+            Kind kind = obj.site() != null ? new Kind(((NewInstance) obj.site().getRValue()).getType(), true)
+                    : operand.getType() instanceof ClassType c ? new Kind(c, false) : ExceptionFlow.any();
+            raise(node, in, kind, new Refs(Set.of(obj), refs.latest(), false), true);
+        }
+    }
+
+    private void raise(Node node, State state, Kind kind, Refs value, boolean direct) {
+        var route = node.owner.exceptions.record(node.stmt, kind, direct);
+        if (route == null) return;
+        for (Catch handler : route.handlers()) {
+            var caught = state.copy();
+            caught.set(handler.getExceptionRef(), value);
+            offer(new Node(node.owner, handler), caught);
+        }
+        if (route.escapes()) publish(node.owner, state, value, kind);
+    }
+
     private State transfer(Node node, State in) {
         Stmt stmt = node.stmt;
+        if (stmt instanceof Catch) return in; // exceptionRef was assigned on the incoming edge
         if (stmt instanceof Invoke call) return invoke(node, in, call);
         if (stmt instanceof New n && n.getRValue() instanceof NewInstance) {
-            if (in.count(Obj.allocated(n)) != Count.ZERO) node.owner.repeated.add(n);
+            Obj obj = objects.computeIfAbsent(n, site -> new Obj(site, null, nextId++));
+            if (in.count(obj) != Count.ZERO) node.owner.repeated.add(n);
             var out = in.copy();
-            out.allocate(n);
+            out.allocate(obj);
             return out;
         }
         if (stmt instanceof FieldStmt<?, ?> op) {
@@ -225,28 +268,22 @@ final class PointerAnalysis {
                 else if (op instanceof LoadField load) out.set(load.getLValue(), Refs.TOP);
                 return out;
             }
-            if (field.getType() == IntType.INT || field.getType() instanceof ArrayType) {
-                node.owner.accesses.put(op, in.access(op.getFieldAccess(), field));
-                if (op instanceof LoadField load && load.getLValue().getType() instanceof ClassType) {
-                    var out = in.copy();
-                    out.set(load.getLValue(), Refs.TOP);
-                    return out;
-                }
-                return in;
-            }
-            if (field.getType() instanceof ClassType) {
-                Access access = in.access(op.getFieldAccess(), field);
+            Access access = in.access(op.getFieldAccess(), field);
+            if (field.getType() == IntType.INT || field.getType() instanceof ArrayType)
+                node.owner.accesses.put(op, access);
+            if (field.getType() instanceof ReferenceType) {
                 var out = in.copy();
                 if (op instanceof StoreField store) out.store(access, in.read(store.getRValue()));
                 else if (op instanceof LoadField load) out.set(load.getLValue(), in.load(access));
                 return out;
             }
         }
-        if (stmt.getDef().orElse(null) instanceof Var var && var.getType() instanceof ClassType) {
+        if (stmt.getDef().orElse(null) instanceof Var var && var.getType() instanceof ReferenceType) {
             // Object array elements, library constants and unsupported definitions
             // have unknown provenance. They must not retain the old local value.
             var out = in.copy();
-            Refs refs = stmt instanceof Copy copy ? in.read(copy.getRValue())
+            Refs refs = stmt instanceof New ? Refs.NON_NULL
+                    : stmt instanceof Copy copy ? in.read(copy.getRValue())
                     : stmt instanceof Cast cast ? in.read(cast.getRValue().getValue()) : Refs.TOP;
             out.set(var, refs);
             return out;
@@ -266,7 +303,11 @@ final class PointerAnalysis {
         State output = null;
         if (opaque) {
             output = in.copy();
-            if (!objectConstructor(call)) output.invalidateHeap();
+            if (!objectConstructor(call)) {
+                output.invalidateHeap();
+                if (node.owner.exceptions.needed())
+                    raise(node, output, ExceptionFlow.any(), Refs.NON_NULL, true);
+            }
             if (call.getResult() != null) output.set(call.getResult(), Refs.TOP);
         }
         List<Target> callees = new ArrayList<>();
@@ -278,16 +319,29 @@ final class PointerAnalysis {
             if (ir.getThis() != null)
                 bindReference(entry, ir.getThis(), target.getValue(), exact);
             for (int i = 0; i < ir.getParams().size(); i++) {
-                if (ir.getParam(i).getType() instanceof ClassType)
+                if (ir.getParam(i).getType() instanceof ReferenceType)
                     bindReference(entry, ir.getParam(i), in.read(call.getInvokeExp().getArg(i)), exact);
             }
-            callees.add(new Target(callee, Map.copyOf(exact), in.allocations.keySet(), in.exceptional));
+            callees.add(new Target(callee, Map.copyOf(exact), in.allocated));
             callers.computeIfAbsent(callee, ignored -> new LinkedHashSet<>()).add(node);
+            // A new protected caller of a shared clone can request more exit types
+            // even when it contributes no new points-to facts.
+            if (callee.exceptions.subscribe(node.owner.exceptions, call)) {
+                for (Stmt s : callee.cfg) {
+                    var prior = new Node(callee, s);
+                    if (inStates.containsKey(prior)) enqueue(prior);
+                }
+            }
             offer(new Node(callee, callee.cfg.getEntry()), entry);
+            for (var e : thrown.getOrDefault(callee, Map.of()).entrySet()) {
+                State exit = e.getValue();
+                State failed = in.resume(exit);
+                raise(node, failed, e.getKey(), failed.visible(exit.read(ReturnValue.INSTANCE)), false);
+            }
             State summary = returns.get(callee);
             if (summary == null) continue;
             State returned = in.resume(summary);
-            if (call.getResult() != null && call.getResult().getType() instanceof ClassType)
+            if (call.getResult() != null && call.getResult().getType() instanceof ReferenceType)
                 returned.set(call.getResult(), returned.visible(summary.read(ReturnValue.INSTANCE)));
             if (output == null) output = returned;
             else output.join(returned);
@@ -300,7 +354,7 @@ final class PointerAnalysis {
     // of size one alone does not distinguish two generations of one site.
     private static void bindReference(State entry, Var formal, Refs refs, Map<Var, Obj> exact) {
         entry.set(formal, refs);
-        if (refs.unknown() || refs.nullable() || refs.objects().size() != 1 || entry.exceptional) return;
+        if (refs.unknown() || refs.nullable() || refs.objects().size() != 1) return;
         Obj obj = refs.objects().iterator().next();
         if (refs.latest() || entry.count(obj) == Count.ONE) exact.put(formal, obj);
     }

@@ -88,7 +88,7 @@ final class HeapPlan {
     private void requireNormalFlow(Stmt s) {
         if (s instanceof New n) {
             if (n.getRValue() instanceof NewArray a) require(a.getLength());
-            if (n.getRValue() instanceof NewMultiArray a) require(a.getLength(0));
+            if (n.getRValue() instanceof NewMultiArray a) a.getLengths().forEach(this::require);
         } else if (s instanceof Binary b && b.getRValue() instanceof ArithmeticExp a
                 && (a.getOperator() == ArithmeticExp.Op.DIV || a.getOperator() == ArithmeticExp.Op.REM)) {
             Integer divisor = Dimensions.constant(a.getOperand2());
