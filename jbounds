@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+root="$(cd "$(dirname "$0")" && pwd)"
+jar="$root/Tai-e/build/tai-e-all-0.5.5-SNAPSHOT.jar"
+native_dir="$root/Tai-e/build/smt-native"
+if [[ ! -f "$jar" ]]; then
+    echo "jbounds: missing $jar — run 'make build' first." >&2
+    exit 2
+fi
+exec java -Djava.library.path="$native_dir" -cp "$jar" bounds.BoundsCli "$@"

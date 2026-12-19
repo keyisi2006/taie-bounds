@@ -260,6 +260,10 @@ public class Options implements Serializable {
     }
 
     @JsonProperty
+    @Option(names = "--output-dir",
+            description = "Output directory (default: ${DEFAULT-VALUE})",
+            defaultValue = DEFAULT_OUTPUT_DIR,
+            converter = OutputDirConverter.class)
     @JsonSerialize(using = OutputDirSerializer.class)
     @JsonDeserialize(using = OutputDirDeserializer.class)
     private File outputDir = new PlaceholderAwareFile(DEFAULT_OUTPUT_DIR);

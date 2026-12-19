@@ -43,73 +43,81 @@ Windows 用户运行 `start-dev.bat` 进入容器。Linux 用户也可以运行�
 docker run --rm -it -v "$PWD:/workspace/handout" -v sa-labs-gradle:/opt/gradle-cache sa-labs-dev:latest bash
 ```
 
-在项目根目录运行以下任一命令。
+首次使用先执行一次 `make build`（静默构建含依赖的 Tai-e JAR 与 `Tai-e/build/smt-native`，加 `VERBOSE=1` 可查看 Gradle 详细输出），随后即可通过统一命令行 **`./jbounds`** 直接分析 `.java` 文件、源码目录或已编译的 `.class`/`.jar`：
 
 ```sh
-make demo          # 构建、编译样例、分析 BoundsDesign，打印彩色终端诊断并生成 build/bounds.html
-make smt-demo      # 构建并分析 BoundsDesign（开启 SMT 与隔离 JVM 重放），输出诊断摘要与 build/smt.html
-make report        # 运行全部 5 组样例（开启 SMT 与 JVM 重放），生成汇总交互式网页报告 build/report.html
-make inter-demo    # 构建并分析跨方法样例，输出终端诊断与 build/inter.html
-make field-demo    # 构建并分析队列、别名和类初始化样例，输出终端诊断与 build/fields.html
+# 像 g++ 一样直接分析源码目录或单个 .java 文件（自动 javac -g、自动找 main、默认静默内部日志）
+./jbounds source/
+./jbounds source/ -m Main --verify -o build/report.html
+./jbounds examples/BoundsDesign.java --verify -o build/smt.html
+
+# 分析已编译目录或 JAR，可选附带 --sources 显示源码片段
+./jbounds build/my-app --sources source -m Main --verify
+
+# 复用子命令：渲染已有 TSV 或重放已有反例文件
+./jbounds view build/smt.tsv --all
+./jbounds verify build/examples build/smt.witnesses.tsv
+```
+
+`Makefile` 作为开发与实验快捷脚本，全部演示目标均直接委托给 `./jbounds`（不重复维护分析参数）：
+
+```sh
+make demo          # 构建并分析 BoundsDesign，打印彩色终端诊断并生成 build/bounds.html
+make smt-demo      # 构建并分析 BoundsDesign（开启 --verify JVM 重放），输出诊断与 build/smt.html
+make report        # 运行全部 5 组样例（开启 --verify），合并生成交互式总览报告 build/report.html
+make inter-demo    # 分析跨方法样例，输出终端诊断与 build/inter.html
+make field-demo    # 分析队列、别名和类初始化样例，输出终端诊断与 build/fields.html
 make pointer-demo  # 只分析已初始化的 A.push 调用示例，输出终端诊断与 build/pointer.html
-make view          # 将已有 TSV 报告渲染为终端诊断与单文件 HTML（不重跑分析）
-make verify        # 在独立子 JVM 中重放校验已有报告对应的 .witnesses.tsv
-make test          # 数值域、过程间、堆、入口、维度压力测试与 Stage 3 符号执行/重放回归测试
+make test          # 数值域、过程间、堆、入口、维度压力测试与 Stage 3 / jbounds 回归测试
 make benchmark     # 在预热后的 JVM 中重复测量两阶段与三阶段求解性能
-make build         # 只构建含依赖的 Tai-e JAR 并准备 Tai-e/build/smt-native
+make build         # 构建含依赖的 Tai-e JAR 并准备 Tai-e/build/smt-native
 ```
 
 已有完整缓存时可在 make 命令后追加 `GRADLE_FLAGS="--offline --no-daemon --max-workers=4"`。为减少 Docker Desktop 的文件访问开销，容器内会把构建输入暂存到临时目录，在那里运行 Gradle，再将 JAR 与 `smt-native/` 写回 `Tai-e/build/`。设置 `BOUNDS_STAGE=0` 可直接在挂载目录构建。
 
-### 分析自己的程序
+### 选项说明
 
-先执行一次 `make build`。例如将源文件编译到 `build/input`，再按完整类名指定待分析类。无需 main 方法。
+`./jbounds --help` 可查看全部选项。初次构建后可以直接用 `./jbounds` 快速比较多种配置：
 
 ```sh
-mkdir -p build/input
-javac -g -d build/input examples/EdgeCases.java
-make analyze CLASSES=build/input INPUT=EdgeCases MODE=full SMT=true SMT_VERIFY=true REPORT=build/edges.tsv
+./jbounds examples/InterCases.java -k 3 --no-smt
+./jbounds examples/InterCases.java -k 2 --no-smt
+./jbounds examples/InterCases.java -k 0
+./jbounds examples/InterCases.java --no-inter
+./jbounds examples/InterCases.java --entry InterCases.mixed --verify
 ```
 
-`make analyze` 直接使用当前 JAR。修改分析器后请重新构建。等价的 Tai-e 命令为（分析器会自动查找与 JAR 同级的 `smt-native/` 目录，也支持通过 `-Djava.library.path` 显式指定）：
+| `jbounds` 选项 | 对应 Tai-e 选项 | 默认值 | 含义 |
+|---|---|---:|---|
+| `-m, --main <Class>` | `-m` | 无 | 指定入口主类（例如 `Main` 或 `pkg.Main`） |
+| `-e, --entry <spec>` | `entry` | `auto` | 入口选择：`auto`、`all` 或 `包名.类名.方法名`（含同名重载） |
+| `--classes <C1,C2>` | `--input-classes` | 全部 | 仅分析输入路径中的指定类（默认加载输入目录/源码中的全部类） |
+| `-o, --html <file>` | — | 无 | 输出单文件离线交互式 HTML 报告 |
+| `--tsv <file>` | `--output` | 临时文件 | 保留原始 TSV 三联文件（`.tsv`、`.contexts.tsv`、`.witnesses.tsv`） |
+| `--verify` | `smt-verify:true` | 关闭 | 在隔离的子 JVM 中重放校验所有 SMT 反例；出于安全默认不执行被分析字节码 |
+| `--no-smt` | `smt:false` | 开启 SMT | 关闭 Stage 3 符号执行，仅运行前两阶段抽象解释 |
+| `-k <n>` | `k` | `3` | 保留最近 K 个调用位置；0 仍传播参数和返回值，所有调用共享一个方法实例 |
+| `--mode <name>` | `mode` | `full` | Stage 2 数值域配置（`interval` / `octagon` / `scales` / `no-stride` / `full`） |
+| `--no-inter` | `inter:false` | 开启 | 单独分析每个方法，忽略入口限制，把调用返回值视为未知（此时不启用 Stage 3） |
+| `--no-fields` | `fields:false` | 开启 | 关闭 `int` 字段和数组字段长度传播，仍保留调用目标解析 |
+| `--closed-world` | `closed-world:true` | 关闭 | 确认已加载全部可能实现时，开启闭世界类层次分析 |
+| `--max-contexts <n>` | `max-contexts` | `4096` | 整个程序的方法实例总数上限，包含入口实例 |
+| `--smt-loops <n>` | `smt-loops` | `64` | 单次动态调用允许经过循环回边的最大次数，超限截断并保持 `UNKNOWN` |
+| `--smt-depth <n>` | `smt-depth` | `12` | 符号执行最大调用栈深度（不含隐式类初始化与构造参数准备帧） |
+| `--smt-steps <n>` | `smt-steps` | `20000` | 单个目标访问点在符号执行中的最大状态步数预算 |
+| `--smt-timeout <ms>` | `smt-timeout-ms` | `3000` | 单个目标访问点（含 Z3 求解）的超时毫秒数 |
+| `--all` / `--color` / `-v` | — | 仅展开问题 / `auto` / 静默 | `--all` 展开 `SAFE`/`UNREACHABLE`；`--color` 取 `auto`/`always`/`never`；`-v` 显示完整 `javac` 与 Tai-e 日志 |
+| `--fail-on-unsafe` | — | 关闭 | 检出任意 `UNSAFE` 时返回非零退出码（1），便于 CI / 脚本集成 |
+
+需要直接调用底层 Tai-e 时（例如自动化脚本或回归测试），同样支持：
 
 ```sh
 java -jar Tai-e/build/tai-e-all-0.5.5-SNAPSHOT.jar \
-  -cp build/input --input-classes EdgeCases \
-  -a "bounds=mode:full;smt:true;smt-verify:true" --output build/edges.tsv
+  -acp build/my-app -m Main \
+  -a "bounds=mode:full;smt:true;smt-verify:true" --output build/out.tsv
 ```
 
-### 选项说明
-
-`make inter-demo` 会加载 [InterCases.java](examples/InterCases.java) 中所有示例类。初次构建后可以用同一 JAR 快速比较多种配置。
-
-```sh
-make analyze INPUT=InterCases K=3 SMT=false REPORT=build/k3.tsv
-make analyze INPUT=InterCases K=2 SMT=false REPORT=build/k2.tsv
-make analyze INPUT=InterCases K=0 SMT=true REPORT=build/k0-smt.tsv
-make analyze INPUT=InterCases INTER=false REPORT=build/intra.tsv
-make analyze INPUT=InterCases ENTRY=InterCases.mixed REPORT=build/mixed.tsv
-```
-
-| Make 变量 | Tai-e 选项 | 默认值 | 含义 |
-|---|---|---:|---|
-| `INTER` | `inter` | `true` | 设为 `false` 可单独分析每个方法，忽略入口限制，把调用返回值视为未知（此时不启用 Stage 3） |
-| `FIELDS` | `fields` | `true` | 跟踪 `int` 字段和数组字段的长度。设为 `false` 关闭字段数值传播，仍保留调用目标解析 |
-| `K` | `k` | `3` | 保留最近 K 个调用位置。0 仍传播参数和返回值，所有调用共享一个方法实例 |
-| `ENTRY` | `entry` | `auto` | 支持 `auto`、`all` 或 `包名.类名.方法名`，指定名称时纳入同名重载 |
-| `CLOSED_WORLD` | `closed-world` | `false` | 确认已加载全部可能实现时，可以开启闭世界类层次分析 |
-| `MAX_CONTEXTS` | `max-contexts` | `4096` | 整个程序的方法实例总数上限，包含入口实例 |
-| `MODE` | `mode` | `full` | Stage 2 数值域配置（`interval` / `octagon` / `scales` / `no-stride` / `full`） |
-| `SMT` | `smt` | `true` | 设为 `true` 在 Stage 2 之后对剩余 `UNKNOWN` 访问点启用 Stage 3 符号执行与 Z3 求解 |
-| `SMT_LOOPS` | `smt-loops` | `64` | 单次动态调用内允许经过循环回边的最大次数，超限截断并保持 `UNKNOWN` |
-| `SMT_DEPTH` | `smt-depth` | `12` | 符号执行最大调用栈深度（不含隐式类初始化与构造参数准备帧） |
-| `SMT_STEPS` | `smt-steps` | `20000` | 单个目标访问点在符号执行中的最大状态步数预算 |
-| `SMT_TIMEOUT_MS` | `smt-timeout-ms` | `3000` | 单个目标访问点（含 Z3 求解）的超时毫秒数 |
-| `SMT_VERIFY` | `smt-verify` | `false` | 设为 `true` 在隔离的子 JVM 中重放校验所有 SMT 反例；出于安全默认不执行被分析字节码 |
-
-命令行也可以传 `-a "bounds=mode:full;inter:true;k:3;smt:true;smt-verify:true"`。一次分析多个类时，`INPUT` 是逗号分隔的完整类名。仅在 classpath 上的类未必被加载，尤其是没有直接引用的子类。可用 `--app-class-path` 将整个应用目录交给 Tai-e。
-
-入口决定报告的适用范围。默认优先选择 Tai-e 指定的主方法，否则查找标准的 `public static void main(String[])`。没有主方法时，选择应用调用图中没有外部入边的强连通分量，把其中每个方法作为独立入口。这也涵盖没有其他调用者的递归组。类初始化器总是额外的入口。分析可被任意外部代码调用的库时，建议使用 `ENTRY=all`，此时每个方法还会接收一份未知参数。
+入口决定报告的适用范围。默认优先选择 `-m` 指定的主类，否则查找标准的 `public static void main(String[])`。没有主方法时，选择应用调用图中没有外部入边的强连通分量，把其中每个方法作为独立入口（涵盖没有其他调用者的递归组）。类初始化器总是额外的入口。分析可被任意外部代码调用的库时，建议使用 `--entry all`，此时每个方法还会接收一份未知参数。
 
 ### 有状态的队列
 
@@ -129,9 +137,9 @@ class IntQueue {
 先运行 `make field-demo`，再用以下命令单独检查三个调用者。
 
 ```sh
-make analyze INPUT=FieldCases,IntQueue ENTRY=FieldCases.session REPORT=build/session.tsv
-make analyze INPUT=FieldCases,IntQueue ENTRY=FieldCases.drain REPORT=build/drain.tsv
-make analyze INPUT=FieldCases,IntQueue ENTRY=FieldCases.overflow SMT_VERIFY=true REPORT=build/overflow.tsv
+./jbounds examples/FieldCases.java --entry FieldCases.session
+./jbounds examples/FieldCases.java --entry FieldCases.drain
+./jbounds examples/FieldCases.java --entry FieldCases.overflow --verify
 ```
 
 | 入口 | 调用方式 | 逐上下文结果（三阶段） |
@@ -169,8 +177,8 @@ class PointerCases {
 
 ```sh
 make pointer-demo
-make analyze INPUT=PointerCases,A,IntQueue ENTRY=A.push REPORT=build/external.tsv
-make analyze INPUT=PointerCases,A,IntQueue ENTRY=PointerCases.overflow SMT_VERIFY=true REPORT=build/overflow.tsv
+./jbounds build/examples --classes PointerCases,A,IntQueue --sources examples --entry A.push
+./jbounds build/examples --classes PointerCases,A,IntQueue --sources examples --entry PointerCases.overflow --verify
 ```
 
 | 入口 | `put` 的上下文 | `minIndex` | `maxIndexMinusLength` | 判定（两阶段 / 三阶段） |
@@ -186,18 +194,17 @@ make analyze INPUT=PointerCases,A,IntQueue ENTRY=PointerCases.overflow SMT_VERIF
 
 为便于人工阅读与演示，[ReportRenderer](src/main/java/bounds/ReportRenderer.java) 基于这三份 TSV 与源码目录生成两种人类友好视图（零外部依赖，不影响 TSV 机器格式）：
 
-- **终端诊断摘要**（[TerminalReport](src/main/java/bounds/TerminalReport.java)）：`make demo` / `make smt-demo` / `make view` 自动输出类 `rustc` 风格的彩色诊断，重点突出 **红色 `UNSAFE` 错误** 与 **黄色 `UNKNOWN` 警告**，定位源码行并用 `^^^^` / `~~~~` 标出数组访问表达式，同时将反例 JSON 翻译为可直接阅读的 Java 复现代码（如 `Integer.MAX_VALUE`、对象构造与别名变量）；`SAFE` 与 `UNREACHABLE` 默认折叠为紧凑汇总（可加 `--all` 展开）。
-- **单文件交互式 HTML 报告**（[HtmlReport](src/main/java/bounds/HtmlReport.java)）：`make view` 生成与报告同名的 `.html`，`make report` 合并全部 5 组样例生成 `build/report.html`。纯内联 HTML/CSS/JS，双击即可离线打开，包含：
+- **终端诊断摘要**（[TerminalReport](src/main/java/bounds/TerminalReport.java)）：`./jbounds` 与 `make *-demo` 自动输出类 `rustc` 风格的彩色诊断（默认静默 Tai-e 启动日志），重点突出 **红色 `UNSAFE` 错误** 与 **黄色 `UNKNOWN` 警告**，定位源码行并用 `^^^^` / `~~~~` 标出数组访问表达式，同时将反例 JSON 翻译为可直接阅读的 Java 复现代码（如 `Integer.MAX_VALUE`、对象构造与别名变量）；`SAFE` 与 `UNREACHABLE` 默认折叠为紧凑汇总（可加 `--all` 展开）。
+- **单文件交互式 HTML 报告**（[HtmlReport](src/main/java/bounds/HtmlReport.java)）：`./jbounds ... -o out.html` 生成单报告，`make report` 合并全部 5 组样例生成 `build/report.html`。纯内联 HTML/CSS/JS，双击即可离线打开，包含：
   - 顶部可点击的 `UNSAFE` / `UNKNOWN` / `SAFE` / `UNREACHABLE` 概览卡片与三阶段分流条；
   - 按状态、阶段（Stage 2 / Stage 3）、JVM 验证、样例组、类与关键字的实时筛选；
-  - 问题优先（`UNSAFE → UNKNOWN → SAFE → UNREACHABLE`）的展开式详情抽屉：含高亮源码片段、一键复制 Java 复现代码、调用栈轨迹以及多上下文对照表；
+  - 问题优先（`UNSAFE → UNKNOWN → SAFE → UNREACHABLE`）的两层渐进式抽屉：先展示高亮源码片段与可达调用上下文表格，点击任意上下文行展开具体越界下标、长度、可一键复制的 Java 复现代码与调用栈轨迹；
   - 完整**源码视图**标签页（点击高亮行在源码中原地展开诊断抽屉）与深浅色主题切换。
 
-也可手动渲染任意 TSV 报告（`--sources` 指定对应 `.java` 源码目录）：
+也可对已有 TSV 报告直接渲染，无需重跑分析：
 
 ```sh
-java -cp Tai-e/build/tai-e-all-0.5.5-SNAPSHOT.jar bounds.ReportRenderer \
-  build/edges.tsv --sources examples --html build/edges.html --terminal
+./jbounds view build/smt.tsv --sources examples --html build/smt.html --terminal
 ```
 
 主报告每行对应一条 Tai-e `LoadArray` 或 `StoreArray` 语句。相同源码行可能有多条读写，使用 `method`、`line` 和 `stmt` 定位。数组与下标列使用 IR 变量名，`%v` 常为临时变量。
@@ -270,7 +277,7 @@ if (x >= 0 && x <= a.length / 2) {
 | 触发循环/递归深度/步数上限、超时、未建模调用或外部对象输入 | `UNKNOWN` | 任一路径被截断即禁止提升为 `SAFE`，避免假安全 |
 | 完备枚举后没有任何路径到达目标的越界检查（如先触发 NPE） | `UNKNOWN` | `note` 记为 `smt-no-path`，保守处理 |
 
-- [WitnessReplay](src/main/java/bounds/WitnessReplay.java) 负责隔离的 JVM 反例重放校验：启动独立的 `-Xmx512m` 子 JVM 进程，每个反例都在基于 `ClassLoader.getPlatformClassLoader()` 的全新 `URLClassLoader` 中加载目标类（确保 `InitChecks` 等静态字段与 `<clinit>` 每次均从干净状态触发），反序列化 JSON 中的接收者、数组、构造器与别名图并反射调用入口，校验抛出的 `ArrayIndexOutOfBoundsException` 其异常栈顶与完整调用链是否精确匹配目标方法与源码行。支持 `smt-verify:true` 自动运行，也支持 `make verify` 独立校验。
+- [WitnessReplay](src/main/java/bounds/WitnessReplay.java) 负责隔离的 JVM 反例重放校验：启动独立的 `-Xmx512m` 子 JVM 进程，每个反例都在基于 `ClassLoader.getPlatformClassLoader()` 的全新 `URLClassLoader` 中加载目标类（确保 `InitChecks` 等静态字段与 `<clinit>` 每次均从干净状态触发），反序列化 JSON 中的接收者、数组、构造器与别名图并反射调用入口，校验抛出的 `ArrayIndexOutOfBoundsException` 其异常栈顶与完整调用链是否精确匹配目标方法与源码行。支持 `--verify`（`smt-verify:true`）自动运行，也支持 `./jbounds verify` 独立校验。
 
 ## 回归实验
 

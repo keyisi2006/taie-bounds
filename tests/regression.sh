@@ -106,3 +106,37 @@ grep -q 'Integer.MAX_VALUE' build/reports/report.html
 grep -q 'SKIPPED:large-array' build/reports/report.html
 grep -q 'ERRORS .* UNSAFE (65)' build/reports/report.txt
 grep -q 'WARNINGS .* UNKNOWN (5)' build/reports/report.txt
+
+# End-to-end check of ./jbounds on a standalone source directory with Main.java.
+rm -rf build/cli-sample
+mkdir -p build/cli-sample/demo
+cat > build/cli-sample/demo/Helper.java <<'EOF'
+package demo;
+public class Helper {
+    public static int safeRead(int[] a, int i) {
+        if (i >= 0 && i < a.length) return a[i];
+        return 0;
+    }
+    public static void badWrite(int[] a) {
+        a[a.length] = 9;
+    }
+}
+EOF
+cat > build/cli-sample/demo/Main.java <<'EOF'
+package demo;
+public class Main {
+    public static void main(String[] args) {
+        int[] data = new int[2];
+        Helper.safeRead(data, 1);
+        Helper.badWrite(data);
+    }
+}
+EOF
+rm -rf output
+./jbounds build/cli-sample -m demo.Main --verify --color never -o build/reports/cli-sample.html > build/reports/cli-sample.txt
+test ! -e output
+! grep -q '\[WorldBuilder\]' build/reports/cli-sample.txt
+grep -q '\[UNSAFE\] #1 Helper.badWrite' build/reports/cli-sample.txt
+grep -q '\[VERIFIED\]' build/reports/cli-sample.txt
+grep -q 'SAFE (1)' build/reports/cli-sample.txt
+test -s build/reports/cli-sample.html
