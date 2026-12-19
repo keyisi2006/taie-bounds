@@ -49,7 +49,10 @@ final class ReportModel {
     }
 
     record SourceFile(String displayPath, Path path, List<String> lines) {}
-    record Span(int start, int end) {}
+    /** Lines are 1-based. Offsets are 0-based, with an exclusive end. */
+    record Span(int line, int start, int endLine, int end) {
+        static Span lineOnly(int line) { return new Span(line, -1, line, -1); }
+    }
 
     record WitnessView(String context, MethodSig entry, String rawInputs, String javaRepro,
                        int index, int length, List<String> stackFrames, String verification) {
@@ -63,10 +66,18 @@ final class ReportModel {
     record ContextView(String context, String status, String lower, String relativeUpper,
                        int dimensions, String note, WitnessView witness) {}
 
-    record Finding(String suite, MethodSig method, int line, int stmt, String accessKind,
+    record Finding(String suite, MethodSig method, int irLine, int stmt, String accessKind,
                    String arrayVar, String indexVar, String status, String lower, String relativeUpper,
                    int dimensions, String note, String stage, String summaryText,
                    String sourceFile, Span span, List<ContextView> contexts, List<WitnessView> witnesses) {
+        int line() { return span.line(); }
+
+        Finding located(Span location) {
+            return new Finding(suite, method, irLine, stmt, accessKind, arrayVar, indexVar,
+                    status, lower, relativeUpper, dimensions, note, stage, summaryText, sourceFile,
+                    location, contexts, witnesses);
+        }
+
         int severityRank() {
             return switch (status) {
                 case "UNSAFE" -> 0;
@@ -180,37 +191,18 @@ final class ReportModel {
             var sf = sources.find(method.className);
             suiteFindings.add(new Finding(suite, method, line, stmt, kind, arrayVar, indexVar, status,
                     lower, relUpper, dims, note, stage, summary,
-                    sf == null ? null : sf.displayPath, new Span(-1, -1), ctxs, ws));
+                    sf == null ? null : sf.displayPath, Span.lineOnly(line), ctxs, ws));
         }
-        assignSpans(suiteFindings, sources);
-        out.addAll(suiteFindings);
-    }
-
-    /** Assign source column spans per (file, line) in IR statement order so duplicate
-     * syntactic accesses on one line (e.g. a[0] < 0 ... a[a[0]]) map to distinct spans. */
-    private static void assignSpans(List<Finding> findings, SourceIndex sources) {
-        Map<String, List<Integer>> byLine = new LinkedHashMap<>();
-        for (int i = 0; i < findings.size(); i++) {
-            Finding f = findings.get(i);
-            if (f.sourceFile == null || f.line <= 0) continue;
-            byLine.computeIfAbsent(f.sourceFile + ":" + f.line, k -> new ArrayList<>()).add(i);
-        }
-        for (List<Integer> indices : byLine.values()) {
-            indices.sort(Comparator.comparingInt(idx -> findings.get(idx).stmt));
-            Finding first = findings.get(indices.get(0));
-            SourceFile sf = sources.byDisplayPath(first.sourceFile);
-            if (sf == null || first.line > sf.lines().size()) continue;
-            String srcLine = sf.lines().get(first.line - 1);
-            Set<String> claimed = new HashSet<>();
-            for (int idx : indices) {
-                Finding f = findings.get(idx);
-                Span sp = SourceIndex.accessSpan(srcLine, f.arrayVar, f.indexVar, f.accessKind, claimed);
-                claimed.add(f.accessKind + ":" + sp.start() + ":" + sp.end());
-                findings.set(idx, new Finding(f.suite, f.method, f.line, f.stmt, f.accessKind,
-                        f.arrayVar, f.indexVar, f.status, f.lower, f.relativeUpper, f.dimensions,
-                        f.note, f.stage, f.summaryText, f.sourceFile, sp, f.contexts, f.witnesses));
+        Map<MethodSig, List<Finding>> byMethod = new LinkedHashMap<>();
+        for (Finding f : suiteFindings)
+            byMethod.computeIfAbsent(f.method, k -> new ArrayList<>()).add(f);
+        byMethod.forEach((method, group) -> {
+            var spans = sources.locate(method, group);
+            for (Finding f : group) {
+                Span span = spans.get(f.stmt);
+                out.add(span == null ? f : f.located(span));
             }
-        }
+        });
     }
 
     private static List<String[]> readTsv(Path file) throws IOException {
@@ -567,90 +559,13 @@ final class ReportModel {
 
         Collection<SourceFile> allFiles() { return byPath.values(); }
 
-        /** Best-effort column span of the array access expression on a source line. */
-        static Span accessSpan(String line, String arrayVar, String indexVar,
-                               String accessKind, Set<String> claimed) {
-            if (line == null || line.isEmpty()) return new Span(0, 0);
-            List<Span> candidates = new ArrayList<>();
-            if (arrayVar != null && !arrayVar.startsWith("%") && !arrayVar.startsWith("$")) {
-                var p = Pattern.compile("\\b" + Pattern.quote(arrayVar) + "\\s*\\[");
-                Matcher m = p.matcher(line);
-                while (m.find()) {
-                    int end = closingBracket(line, line.indexOf('[', m.start()));
-                    if (end > m.start()) candidates.add(new Span(m.start(), end + 1));
-                }
-            }
-            if (candidates.isEmpty()) {
-                // Fall back to indexing brackets (skipping array types like int[] and new T[n]).
-                for (int i = 0; i < line.length(); i++) {
-                    if (line.charAt(i) != '[') continue;
-                    int close = closingBracket(line, i);
-                    if (close <= i + 1) continue;
-                    String before = line.substring(0, i).trim();
-                    if (before.matches(".*\\bnew\\s+[\\w.$]+")) continue;
-                    int start = i - 1;
-                    while (start >= 0 && (Character.isJavaIdentifierPart(line.charAt(start))
-                            || line.charAt(start) == '.' || line.charAt(start) == ')' || line.charAt(start) == '(')) {
-                        start--;
-                    }
-                    candidates.add(new Span(start + 1, close + 1));
-                }
-            }
-            if (candidates.size() == 1) return candidates.get(0);
-            if (candidates.size() > 1) return pickBestSpan(line, candidates, indexVar, accessKind, claimed);
-            int lead = 0;
-            while (lead < line.length() && Character.isWhitespace(line.charAt(lead))) lead++;
-            return new Span(lead, line.trim().length() + lead);
-        }
+        private final Map<Path, JavaAccessMap> parsed = new HashMap<>();
 
-        private static Span pickBestSpan(String line, List<Span> spans, String indexVar,
-                                         String accessKind, Set<String> claimed) {
-            // Post-order (smaller end first, then smaller start) matches Java evaluation order:
-            // left-to-right and inner array access before enclosing outer access.
-            List<Span> ordered = new ArrayList<>(spans);
-            ordered.sort(Comparator.comparingInt(Span::end).thenComparingInt(Span::start));
-
-            String lit = indexVar != null && indexVar.startsWith("%ci") ? indexVar.substring(3) : null;
-            boolean constTemp = indexVar != null && indexVar.startsWith("%c") && lit == null;
-            boolean namedIdx = indexVar != null && !indexVar.startsWith("%") && !indexVar.startsWith("$");
-            Span best = ordered.get(0);
-            int bestScore = Integer.MIN_VALUE;
-            for (Span sp : ordered) {
-                int open = line.indexOf('[', sp.start());
-                String inside = open >= 0 && sp.end() > open + 1
-                        ? line.substring(open + 1, sp.end() - 1).trim() : "";
-                int score = 0;
-                if (lit != null && inside.equals(lit)) score += 100;
-                if (constTemp && inside.matches("-?\\d+")) score += 80;
-                if (namedIdx && inside.equals(indexVar)) score += 100;
-                if (indexVar != null && indexVar.startsWith("%v")
-                        && inside.matches(".*[+\\-*/%&|^?:().\\[].*")) {
-                    score += 20;
-                }
-                String after = line.substring(sp.end()).trim();
-                boolean lhsAssign = after.startsWith("=") && !after.startsWith("==");
-                if ("write".equals(accessKind) && lhsAssign) score += 50;
-                if ("read".equals(accessKind) && !lhsAssign) score += 25;
-                if (claimed != null && claimed.contains(accessKind + ":" + sp.start() + ":" + sp.end())) {
-                    score -= 60;
-                }
-                if (score > bestScore) {
-                    bestScore = score;
-                    best = sp;
-                }
-            }
-            return best;
-        }
-
-        private static int closingBracket(String line, int open) {
-            if (open < 0) return -1;
-            int depth = 0;
-            for (int i = open; i < line.length(); i++) {
-                char c = line.charAt(i);
-                if (c == '[') depth++;
-                else if (c == ']' && --depth == 0) return i;
-            }
-            return -1;
+        Map<Integer, Span> locate(MethodSig method, List<Finding> group) {
+            SourceFile source = find(method.className);
+            if (source == null) return Map.of();
+            var map = parsed.computeIfAbsent(source.path, ignored -> JavaAccessMap.parse(source));
+            return map.locate(method, group);
         }
     }
 }

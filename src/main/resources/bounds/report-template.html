@@ -851,7 +851,7 @@ details.raw-json pre {
     const grid = el("div", { className: "drawer-grid" });
 
     // 1. Source location with underlined array access at the very top.
-    if (f.sourceFile && DATA.sources[f.sourceFile]) {
+    if (f.sourceFile && f.line > 0 && f.line <= DATA.sources[f.sourceFile]?.length) {
       grid.appendChild(buildSnippetBox(f, compactSource));
     }
 
@@ -897,19 +897,23 @@ details.raw-json pre {
   function buildSnippetBox(f, compact) {
     const lines = DATA.sources[f.sourceFile];
     const start = compact ? f.line : Math.max(1, f.line - 2);
-    const end = compact ? f.line : Math.min(lines.length, f.line + 2);
+    const end = compact ? f.endLine : Math.min(lines.length, f.endLine + 2);
     const pre = el("div", { className: "code-pre" });
     for (let ln = start; ln <= end; ln++) {
       const text = lines[ln - 1] || "";
-      const isTarget = ln === f.line;
+      const isTarget = ln >= f.line && ln <= f.endLine;
+      const from = ln === f.line ? f.spanStart : text.length - text.trimStart().length;
+      const to = ln === f.endLine ? f.spanEnd : text.length;
       const row = el("div", { className: "code-line" + (isTarget ? " hi-" + f.status : "") }, [
         el("span", { className: "ln", text: String(ln) }),
-        renderHighlightedCode(text, isTarget ? f.spanStart : -1, isTarget ? f.spanEnd : -1, f.status)
+        renderHighlightedCode(text, isTarget ? from : -1, to, f.status)
       ]);
       pre.appendChild(row);
     }
     const headerItems = [
-      el("span", { text: f.sourceFile + ":" + f.line + " · " + f.accessKind + " (" + f.methodShort + ")" })
+      el("span", { text: f.sourceFile + ":" + f.line + " · " + f.accessKind + " (" + f.methodShort + ")"
+        + (f.irLine !== f.line ? " · IR L" + f.irLine : "")
+        + (f.spanStart < 0 ? " · 仅定位到行" : "") })
     ];
     if (!compact) {
       headerItems.push(el("button", {

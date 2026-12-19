@@ -182,24 +182,27 @@ final class TerminalReport {
             out.println("    " + paint(accent, annotation));
             return;
         }
-        int target = f.line();
-        int start = Math.max(1, target - 1);
-        int width = Integer.toString(target).length();
+        Span span = f.span();
+        int width = Integer.toString(span.endLine()).length();
         String pad = " ".repeat(width);
-        for (int ln = start; ln <= target; ln++) {
+        for (int ln = Math.max(1, f.line() - 1); ln <= span.endLine(); ln++) {
             String src = sf.lines().get(ln - 1);
             String num = String.format("%" + width + "d", ln);
-            if (ln == target) {
-                out.println("    " + paint(accent + BOLD, num) + paint(GRAY, " │ ") + src);
-                Span span = f.span().start() >= 0 ? f.span()
-                        : SourceIndex.accessSpan(src, f.arrayVar(), f.indexVar(), f.accessKind(), Set.of());
-                int prefix = Math.max(0, span.start());
-                int len = Math.max(1, span.end() - span.start());
-                out.println("    " + pad + paint(GRAY, " │ ") + " ".repeat(prefix)
-                        + paint(accent + BOLD, String.valueOf(caret).repeat(len) + " " + annotation));
-            } else {
+            if (ln < f.line()) {
                 out.println("    " + paint(GRAY, num + " │ " + src));
+                continue;
             }
+            out.println("    " + paint(accent + BOLD, num) + paint(GRAY, " │ ") + src);
+            if (span.start() < 0) {
+                out.println("    " + pad + paint(GRAY, " │ ") + paint(accent, annotation));
+                continue;
+            }
+            int start = ln == span.line() ? span.start() : src.length() - src.stripLeading().length();
+            int end = ln == span.endLine() ? span.end() : src.length();
+            String prefix = src.substring(0, start).replaceAll("[^\\t]", " ");
+            String note = ln == span.endLine() ? " " + annotation : "";
+            out.println("    " + pad + paint(GRAY, " │ ") + prefix
+                    + paint(accent + BOLD, String.valueOf(caret).repeat(Math.max(0, end - start)) + note));
         }
     }
 
@@ -238,7 +241,8 @@ final class TerminalReport {
 
     private String locationText(Finding f) {
         String file = f.sourceFile() != null ? f.sourceFile() : f.method().simpleClass() + ".java";
-        return file + ":" + f.line() + " (stmt #" + f.stmt() + ")";
+        String origin = f.line() == f.irLine() ? "" : ", IR L" + f.irLine();
+        return file + ":" + f.line() + " (stmt #" + f.stmt() + origin + ")";
     }
 
     private String progressBar(Stats s, int width) {

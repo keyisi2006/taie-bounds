@@ -222,6 +222,10 @@ make pointer-demo
 
 主报告每行对应一条 Tai-e `LoadArray` 或 `StoreArray` 语句。相同源码行可能有多条读写，使用 `method`、`line` 和 `stmt` 定位。数组与下标列使用 IR 变量名，`%v` 常为临时变量。
 
+终端和 HTML 共用 [JavaAccessMap](src/main/java/bounds/JavaAccessMap.java)。它用 JDK 自带的 `JavacTask` 解析源码，按类、方法和 Java 求值顺序匹配数组读写，无需重新编译或解析依赖。链式赋值先执行内层写入，复合赋值和自增、自减则在同一表达式上先读后写。跨行赋值可能让字节码的写入行落在右侧表达式上，报告会定位到左侧的数组并附上原始 IR 行号。TSV 和反例重放仍使用原始行号。
+
+渲染旧报告时请提供与分析输入一致的源码。编译器生成的访问（例如枚举映射表和可变参数数组）通常没有显式的数组下标表达式。没有可用的语法树或无法可靠配对时，保留原始行号并省略列高亮。
+
 - **SAFE**：已证明所有可达上下文均满足 `0 <= index < array.length`（未排除空指针异常）。来自 Stage 2 时 `minIndex >= 0` 且 `maxIndexMinusLength <= -1`；来自 Stage 3 完备枚举时 `note` 标注 `smt-unsat`，同时保留 Stage 2 的数值界作为诊断信息。
 - **UNSAFE**：Stage 3 在某条真实符号路径上求得满足 `index < 0 || index >= array.length` 的具体输入模型（`note` 含 `smt-sat`），对应反例写入 `.witnesses.tsv`。若开启 `smt-verify:true` 且重放结果与目标不符，会自动降级回 `UNKNOWN`（`smt-verify-mismatch`）。
 - **UNKNOWN**：未能证明安全，也未构造出已确认的越界反例。`note` 给出具体原因，例如 `dimension-cap`、`intra-fallback:*`、`smt-loop-limit`、`smt-depth-limit`、`smt-step-limit`、`smt-timeout`、`smt-object-input`、`smt-opaque-call`、`smt-no-path` 等。

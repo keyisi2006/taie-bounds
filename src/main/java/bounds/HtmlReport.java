@@ -88,6 +88,8 @@ final class HtmlReport {
             item.put("methodDisplay", f.method().display());
             item.put("methodRaw", f.method().raw());
             item.put("line", f.line());
+            item.put("irLine", f.irLine());
+            item.put("endLine", f.span().endLine());
             item.put("stmt", f.stmt());
             item.put("accessKind", f.accessKind());
             item.put("arrayVar", f.arrayVar());
