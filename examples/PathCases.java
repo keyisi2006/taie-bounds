@@ -89,6 +89,24 @@ public class PathCases {
         dst[a.i] = 1;
     }
 
+    // Both calls pass a reference of unknown provenance. Only the second
+    // caller can supply a fact about the final field before its first read.
+    static void unobserved(PathCell[] cells) {
+        if (cells.length > 0) lateRead(cells[0]);
+    }
+
+    static void observed(PathCell[] cells) {
+        if (cells.length == 0) return;
+        PathCell p = cells[0];
+        if (p.n == 0) lateRead(p);
+    }
+
+    static void lateRead(PathCell p) {
+        int[] dst = new int[1];
+        dst[0] = 1;
+        dst[p.n] = 2;
+    }
+
     static native void mutate(PathCell p);
 
     static void opaque(PathCell[] cells) {

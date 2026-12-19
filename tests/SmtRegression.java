@@ -73,6 +73,12 @@ public class SmtRegression extends Regression {
         check(tightNotes.get("loop").equals("smt-loop-limit"), "loop limit: " + tightNotes.get("loop"));
         check(tightNotes.get("descend").equals("smt-depth-limit"), "descend limit: " + tightNotes.get("descend"));
 
+        // Which queries exceed the short deadline depends on the machine.
+        var timed = rows(dir, "smt-timeouts");
+        check(timed.size() == 26, "Missing timeout targets");
+        for (var r : timed)
+            check(!r[10].contains("smt-interrupted"), "Previous timeout cancelled " + method(r));
+
         var steps = byMethod("smt-cases-steps", 32);
         var stepNotes = notesByMethod("smt-cases-steps");
         expect(steps, "UNKNOWN", "bounded", "loop", "descend");

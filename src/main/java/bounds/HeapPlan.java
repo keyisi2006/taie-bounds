@@ -28,7 +28,9 @@ final class HeapPlan {
     final Set<HeapLoc> writes = new LinkedHashSet<>();
     final Set<Var> reassigned = new HashSet<>();
 
-    private boolean shareReceiver;
+    // Each group represents a single formal's field on this invocation.
+    // Ungrouped locations (including summaries) retain ordinary heap semantics.
+    private final Map<HeapLoc, Var> sharedBase = new HashMap<>();
     private final Set<HeapLoc> needed = new LinkedHashSet<>();
     private final Map<Var, Set<Var>> dependencies = new HashMap<>();
     private final List<StoreField> stores = new ArrayList<>();
@@ -37,7 +39,6 @@ final class HeapPlan {
         this.owner = owner;
         this.enabled = enabled;
         var ir = owner.cfg.getIR();
-        shareReceiver = enabled && receiverOnly();
         // Give actual access operands priority when reaching the dimension cap.
         for (Stmt s : ir) {
             var a = Dimensions.access(s);
@@ -130,34 +131,46 @@ final class HeapPlan {
                 && (cond.getOperand1().isConst() || cond.getOperand2().isConst());
     }
 
-    // In a leaf method whose only heap operations are on this, a definite
-    // receiver at each incoming edge lets all this.f locations share one
-    // coordinate. A single invocation can never observe two of those cells.
-    // A mixed receiver at even one edge disables this optimization.
-    private boolean receiverOnly() {
-        if (owner.root || owner.cfg.getIR().getThis() == null || !owner.barriers.isEmpty()
-                || !owner.cfg.getIR().getExceptionEntries().isEmpty()
-                || owner.accesses.values().stream().noneMatch(a -> a.locations().size() > 1)) return false;
-        for (Stmt s : owner.cfg.getIR()) {
-            if (s.getDef().orElse(null) == owner.cfg.getIR().getThis()) return false;
-            if (s instanceof Invoke call && !PointerAnalysis.objectConstructor(call)) return false;
-            if (s instanceof New n && n.getRValue() instanceof NewInstance) return false;
-            if (s instanceof FieldStmt<?, ?> field && (!(field.getFieldAccess() instanceof InstanceFieldAccess a)
-                    || a.getBase() != owner.cfg.getIR().getThis())) return false;
+    /** Coalesce only direct fields of stable formals in a leaf. The edge
+     * must identify the object, even if different callers supply different
+     * objects. An overlapping second base rules out sharing for that field. */
+    private void selectGroups(List<Target> incoming) {
+        var ir = owner.cfg.getIR();
+        if (!enabled || owner.root || incoming.isEmpty() || !owner.barriers.isEmpty()
+                || !ir.getExceptionEntries().isEmpty()) return;
+        Set<Var> stable = new HashSet<>(incoming.get(0).exact().keySet());
+        for (var edge : incoming)
+            stable.removeIf(v -> edge.retained(v) == null || edge.retained(v).input());
+        stable.removeAll(reassigned);
+        if (stable.isEmpty()) return;
+        for (Stmt s : ir) {
+            if (s instanceof Invoke call && !PointerAnalysis.objectConstructor(call)) return;
+            if (s instanceof New n && n.getRValue() instanceof NewInstance) return;
+            if (s instanceof FieldStmt<?, ?> f && f.getFieldRef().resolveNullable() == null) return;
         }
-        for (var access : owner.accesses.values()) {
-            if (access.locations().isEmpty() || access.locations().stream().anyMatch(HeapLoc::summary)) return false;
+        for (var e : owner.accesses.entrySet()) {
+            if (!(e.getKey().getFieldAccess() instanceof InstanceFieldAccess inst)) continue;
+            Var base = inst.getBase();
+            Access access = e.getValue();
+            if (!stable.contains(base) || access.locations().size() < 2
+                    || access.locations().stream().anyMatch(HeapLoc::summary)) continue;
+            boolean conflict = owner.accesses.entrySet().stream().anyMatch(other ->
+                    other.getKey().getFieldAccess() instanceof InstanceFieldAccess ref
+                            && ref.getBase() != base && access.mayAlias(other.getValue()));
+            if (!conflict) for (var loc : access.locations()) sharedBase.put(loc, base);
         }
-        return true;
     }
 
     boolean precise(Access access) {
-        return shareReceiver || access.locations().size() == 1 && !access.locations().get(0).summary();
+        var locs = access.locations();
+        return !locs.isEmpty() && (sharedBase.containsKey(locs.get(0))
+                || locs.size() == 1 && !locs.get(0).summary());
     }
 
     boolean carries(Target edge, HeapLoc loc) {
-        return edge.output(loc) && (!shareReceiver
-                || loc instanceof InstanceField f && f.object().equals(edge.receiver()));
+        Var base = sharedBase.get(loc);
+        return edge.output(loc) && (base == null
+                || ((InstanceField) loc).object().equals(edge.exact().get(base)));
     }
 
     private static boolean numeric(Var v) {
@@ -200,13 +213,11 @@ final class HeapPlan {
     static Map<Instance, HeapPlan> select(Collection<Instance> owners, boolean inter, boolean enabled) {
         Map<Instance, HeapPlan> plans = new LinkedHashMap<>();
         for (Instance owner : owners) plans.put(owner, new HeapPlan(owner, inter, enabled));
-        for (var p : plans.values()) {
-            for (var call : p.owner.calls.values()) {
-                for (var edge : call.targets()) {
-                    if (edge.receiver() == null) plans.get(edge.owner()).shareReceiver = false;
-                }
-            }
-        }
+        Map<Instance, List<Target>> incoming = new HashMap<>();
+        for (Instance caller : owners) for (var call : caller.calls.values())
+            for (var edge : call.targets())
+                incoming.computeIfAbsent(edge.owner(), ignored -> new ArrayList<>()).add(edge);
+        incoming.forEach((owner, edges) -> plans.get(owner).selectGroups(edges));
         // A live field store can make its RHS (including other loads) live.
         Map<JField, Set<HeapLoc>> observed = new LinkedHashMap<>();
         boolean changed;
@@ -255,15 +266,16 @@ final class HeapPlan {
         } while (changed);
         for (var p : plans.values()) {
             int id = p.owner.cfg.getIR().getVars().size();
-            Map<JField, Var> shared = new HashMap<>();
+            Map<AccessPaths.Path, Var> shared = new HashMap<>();
             for (HeapLoc loc : p.needed) {
                 JField f = loc.field();
-                boolean group = p.shareReceiver && !loc.summary();
-                Var v = group ? shared.get(f) : null;
+                Var base = p.sharedBase.get(loc);
+                var key = base == null ? null : new AccessPaths.Path(base, f);
+                Var v = shared.get(key);
                 if (v == null) {
                     v = new Var(p.owner.cfg.getIR().getMethod(), "@heap" + id + "_" + f.getName(),
                             f.getType(), id++);
-                    if (group) shared.put(f, v);
+                    if (key != null) shared.put(key, v);
                 }
                 p.cells.put(loc, v);
             }
@@ -312,7 +324,7 @@ final class HeapPlan {
             // Never derive x == y from a shared summary coordinate.
             Octagon read = loc.summary() ? in.assign(dest, in.range(field))
                     : in.assign(dest, in.range(field), field, 1, 0);
-            if (shareReceiver) return read;
+            if (sharedBase.containsKey(loc)) return read;
             joined = joined == null ? read : joined.join(read);
         }
         return joined;
@@ -323,15 +335,15 @@ final class HeapPlan {
         if (access == null) return store.getFieldRef().resolveNullable() == null ? in.havoc() : in;
         Var rhs = store.getRValue();
         Octagon out = paths.apply(store, in);
-        boolean updatedReceiver = false;
+        boolean updatedGroup = false;
         for (var e : cells.entrySet()) {
             var loc = e.getKey();
-            boolean shared = shareReceiver && !loc.summary();
-            if ((shared && updatedReceiver) || !access.mayWrite(loc)) continue;
+            boolean shared = sharedBase.containsKey(loc);
+            if ((shared && updatedGroup) || !access.mayWrite(loc)) continue;
             Var target = e.getValue();
             Octagon written = loc.summary() ? out.assign(target, out.range(rhs))
                     : out.assign(target, out.range(rhs), rhs, 1, 0);
-            updatedReceiver |= shared;
+            updatedGroup |= shared;
             out = shared || access.strong(loc) ? written : out.join(written);
         }
         return out;

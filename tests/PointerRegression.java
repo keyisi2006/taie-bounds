@@ -79,12 +79,24 @@ public class PointerRegression extends Regression {
         check(rows.stream().filter(r -> method(r).equals("use")).count() == 64, "Lost clients");
         check(rows.size() == 129 && rows.stream().allMatch(r -> r[6].equals("SAFE")
                 && Integer.parseInt(r[9]) <= 6 && r[10].equals("-")), "Unrelated allocations entered the DBM");
-        // With no call strings, use() sees 64 receivers. Its cap must not
-        // leak into any of the 64 clients' independent post-call accesses.
+        // Each call passes a definite queue. Even K=0 can use one coordinate
+        // per formal field instead of allocating 64 separate data/tail pairs.
         var merged = rows(dir, "stress-merged.contexts").stream()
                 .filter(r -> r[0].startsWith("<ContextStress:")).toList();
-        check(merged.size() == 66, "Missing merged clients");
-        for (var row : merged) {
+        check(merged.size() == 66 && merged.stream().allMatch(r -> r[6].equals("SAFE")
+                && Integer.parseInt(r[9]) <= 6 && r[10].equals("-")), "Parameter sharing lost");
+        var relay = rows(dir, "stress-relay.contexts").stream()
+                .filter(r -> r[0].startsWith("<RelayStress:")).toList();
+        check(relay.size() == 1 && method(relay.get(0)).equals("use"), "Expected one merged K=1 context");
+        var use = relay.get(0);
+        check(use[6].equals("SAFE") && use[7].equals("0") && use[8].equals("-1")
+                && Integer.parseInt(use[9]) <= 4 && use[10].equals("-"), "K=1 relay lost index/length relation");
+        // A single ambiguous edge disables grouping. Retain the truncation
+        // test and ensure the cap does not leak into unrelated callers.
+        var mixed = rows(dir, "stress-mixed.contexts").stream()
+                .filter(r -> r[0].startsWith("<ContextStress:")).toList();
+        check(mixed.size() == 66, "Missing mixed clients");
+        for (var row : mixed) {
             if (method(row).equals("use"))
                 check(row[6].equals("UNKNOWN") && row[10].equals("dimension-cap"), "Truncation lost");
             else

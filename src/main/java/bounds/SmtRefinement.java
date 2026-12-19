@@ -217,6 +217,10 @@ final class SmtRefinement {
             unavailable = true;
             System.err.println("Cannot load JavaSMT/Z3. Check -Djava.library.path or smt-native/: " + e);
             return Outcome.unknown("unavailable");
+        } finally {
+            // JavaSMT may leave the thread interrupted after cancelling a native
+            // call. Clear that flag after cleanup only if this goal timed out.
+            if (shutdown.getNotifier().shouldShutdown()) Thread.interrupted();
         }
     }
 

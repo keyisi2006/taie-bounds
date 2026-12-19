@@ -24,7 +24,14 @@ final class PointerAnalysis {
     private record Node(Instance owner, Stmt stmt) {}
     // A merged callee may see allocations from many unrelated callers. Keep
     // each edge's own input footprint for numeric projection and pruning.
-    record Target(Instance owner, Obj receiver, Set<Obj> allocated, boolean exceptional) {
+    record Target(Instance owner, Map<Var, Obj> exact, Set<Obj> allocated, boolean exceptional) {
+        // On return the same site might denote a new object. Never export a
+        // path on the old instance as the latest instance's field in that case.
+        Obj retained(Var formal) {
+            Obj obj = exact.get(formal);
+            return obj == null || owner.exceptionalExit || owner.created.contains(obj) ? null : obj;
+        }
+
         boolean input(HeapLoc loc) {
             return exceptional || loc instanceof StaticField
                     || allocated.contains(((InstanceField) loc).object());
@@ -101,6 +108,15 @@ final class PointerAnalysis {
         return state == null ? new Access(field, List.of()) : state.access(base, field);
     }
 
+    // Passing or returning a reference does not dereference it. In particular,
+    // a single non-null alternative in the may-set cannot eliminate null.
+    Access bindingAccess(Instance owner, Stmt site, Var base, JField field) {
+        State state = inStates.get(new Node(owner, site));
+        if (state == null || state.exceptional || state.read(base).nullable())
+            return new Access(field, List.of());
+        return state.access(base, field);
+    }
+
     Collection<Instance> solve() {
         for (var method : cfgs.keySet()) {
             if (graph != null && !graph.roots.contains(method)) continue;
@@ -108,9 +124,9 @@ final class PointerAnalysis {
             root.root = true;
             State entry = new State();
             var ir = method.getIR();
-            if (ir.getThis() != null) entry.parameter(ir.getThis());
+            if (ir.getThis() != null) entry.parameter(ir.getThis(), false);
             for (Var p : ir.getParams()) {
-                if (p.getType() instanceof ClassType) entry.parameter(p);
+                if (p.getType() instanceof ClassType) entry.parameter(p, true);
             }
             offer(new Node(root, root.cfg.getEntry()), entry);
         }
@@ -256,19 +272,16 @@ final class PointerAnalysis {
         List<Target> callees = new ArrayList<>();
         for (var target : targets.entrySet()) {
             var callee = instance(target.getKey(), node.owner.push(call, k));
-            // Keep the receiver of this edge, even if another edge reaches the
-            // same context with a different singleton (e.g. K=0 constructors).
-            var receiver = target.getValue();
-            Obj obj = receiver.objects().size() == 1 ? receiver.objects().iterator().next() : null;
-            boolean exact = obj != null && obj.site() != null && (receiver.latest() || in.count(obj) == Count.ONE);
-            callees.add(new Target(callee, exact ? obj : null, in.allocations.keySet(), in.exceptional));
             var entry = in.heap();
             var ir = callee.cfg.getIR();
-            if (ir.getThis() != null) entry.set(ir.getThis(), target.getValue());
+            Map<Var, Obj> exact = new LinkedHashMap<>();
+            if (ir.getThis() != null)
+                bindReference(entry, ir.getThis(), target.getValue(), exact);
             for (int i = 0; i < ir.getParams().size(); i++) {
                 if (ir.getParam(i).getType() instanceof ClassType)
-                    entry.set(ir.getParam(i), in.read(call.getInvokeExp().getArg(i)));
+                    bindReference(entry, ir.getParam(i), in.read(call.getInvokeExp().getArg(i)), exact);
             }
+            callees.add(new Target(callee, Map.copyOf(exact), in.allocations.keySet(), in.exceptional));
             callers.computeIfAbsent(callee, ignored -> new LinkedHashSet<>()).add(node);
             offer(new Node(callee, callee.cfg.getEntry()), entry);
             State summary = returns.get(callee);
@@ -281,6 +294,15 @@ final class PointerAnalysis {
         }
         node.owner.calls.put(call, new Calls(List.copyOf(callees), opaque));
         return output;
+    }
+
+    // Record identity BEFORE joining calls into a shared context. A may-set
+    // of size one alone does not distinguish two generations of one site.
+    private static void bindReference(State entry, Var formal, Refs refs, Map<Var, Obj> exact) {
+        entry.set(formal, refs);
+        if (refs.unknown() || refs.nullable() || refs.objects().size() != 1 || entry.exceptional) return;
+        Obj obj = refs.objects().iterator().next();
+        if (refs.latest() || entry.count(obj) == Count.ONE) exact.put(formal, obj);
     }
 
     static boolean objectConstructor(Invoke call) {
@@ -302,7 +324,7 @@ final class PointerAnalysis {
         var hierarchy = World.get().getClassHierarchy();
         boolean opaque = false;
         for (Obj obj : receiver.objects()) {
-            Refs single = new Refs(Set.of(obj), receiver.latest());
+            Refs single = new Refs(Set.of(obj), receiver.latest(), false);
             if (obj.input()) {
                 for (var impl : possible.methods()) targets.merge(impl, single, Refs::join);
                 opaque |= possible.opaque();

@@ -110,10 +110,24 @@ report pointers-cap "$pointers" 'max-contexts:1'
     echo '        IntQueue live = new IntQueue(1); live.data[live.tail] = 1;'
     echo '    }'
     echo '}'
+    # The extra frame merges all 64 incoming edges to use even with K=1.
+    echo 'class RelayStress {'
+    echo '    static void use(IntQueue q) { q.data[q.tail] = 1; }'
+    echo '    static void relay(IntQueue q) { use(q); }'
+    for ((i=1; i<=64; i++)); do
+        echo "    static void client$i() { IntQueue q = new IntQueue($i); q.tail = $((i-1)); relay(q); }"
+    done
+    echo '}'
+    echo 'class MixedCaller { static void run(boolean flag) {'
+    echo '    IntQueue a = new IntQueue(1); IntQueue b = new IntQueue(0);'
+    echo '    ContextStress.use(flag ? a : b);'
+    echo '} }'
 } >build/ContextStress.java
 javac --release 17 -g -cp build/examples -d build/examples build/ContextStress.java
 report pointer-stress ContextStress,IntQueue 'k:3'
 report stress-merged ContextStress,IntQueue 'k:0'
+report stress-relay RelayStress,IntQueue 'k:1'
+report stress-mixed ContextStress,MixedCaller,IntQueue 'k:0'
 java -ea -cp "build/examples:build/checks:$jar" PointerRegression build/reports
 
 # The 64 receivers have unknown identities and disjoint field lifetimes.
@@ -129,6 +143,11 @@ java -ea -cp "build/examples:build/checks:$jar" PointerRegression build/reports
 javac --release 17 -g -cp build/examples -d build/examples build/PathStress.java
 report paths 'PathCases,PathCell,PathStress' 'k:3'
 java -ea -cp "build/examples:build/checks:$jar" PathRegression build/reports
+
+for k in 0 1 2 3; do
+    report "bindings-k$k" BindingCases,BindingBox "k:$k"
+done
+java -ea -cp "build/examples:build/checks:$jar" BindingRegression build/reports
 
 # Stage 3: bounded bitvector symbolic execution, completeness and isolated JVM replay.
 smt_native="$(dirname "$jar")/smt-native"
@@ -147,6 +166,8 @@ smt_report smt-cases-tight SmtCases 'smt:true;smt-loops:1;smt-depth:2'
 smt_report smt-cases-steps SmtCases 'smt:true;smt-steps:5'
 smt_report smt-design BoundsDesign,EdgeCases 'smt:true;smt-verify:true'
 smt_report smt-interval BoundsDesign 'mode:interval;smt:true;smt-loops:32;smt-timeout-ms:1500'
+# A timeout in one goal must not cancel subsequent goals on the same thread.
+smt_report smt-timeouts BoundsDesign 'mode:interval;smt:true;smt-loops:32;smt-timeout-ms:10'
 smt_report smt-inter "$cases" 'smt:true;smt-verify:true'
 smt_report smt-inter-k0 "$cases" 'k:0;smt:true'
 smt_report smt-fields "$fields" 'smt:true;smt-verify:true'

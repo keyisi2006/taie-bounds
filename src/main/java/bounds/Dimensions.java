@@ -179,6 +179,11 @@ final class Dimensions {
                     work.addLast(new Scale(new Coordinate(space, d.var), d.factor)));
             space.snapshots.forEach((p, frozen) -> space.link(links, p, space, frozen));
             var owner = entry.getKey();
+            var paths = space.heap.paths;
+            paths.reads.forEach((load, v) -> space.link(links, load.getLValue(), space, v));
+            paths.updates.values().forEach(updates -> {
+                for (var u : updates) space.link(links, u.source(), space, u.target());
+            });
             owner.accesses.forEach((s, access) -> {
                 if (s instanceof LoadField load) {
                     for (var loc : access.locations())
@@ -199,6 +204,11 @@ final class Dimensions {
                 for (var target : edge.targets()) {
                     var callee = spaces.get(target.owner());
                     IR ir = target.owner().cfg.getIR();
+                    var flow = paths.flow(call, target.owner());
+                    for (var b : flow.entry.bindings) space.link(links, b.from(), callee, b.to());
+                    for (var b : flow.outputs) space.link(links, b.to(), callee, b.from());
+                    for (var ret : flow.returns.values())
+                        for (var b : ret.bindings) space.link(links, b.to(), callee, b.from());
                     callee.heap.cells.forEach((loc, v) -> {
                         if (callee.heap.carries(target, loc))
                             space.link(links, space.heap.cells.get(loc), callee, v);

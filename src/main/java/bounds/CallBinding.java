@@ -17,6 +17,7 @@ final class CallBinding {
     private final List<Binding> afterCall = new ArrayList<>();
     private final Set<Var> writes = new HashSet<>();
     private final Var result;
+    private final FieldFlow fields;
 
     CallBinding(Dimensions caller, Invoke site, Dimensions callee, PointerAnalysis.Target edge) {
         result = site.getResult();
@@ -32,15 +33,14 @@ final class CallBinding {
         var paths = caller.heap.paths;
         writes.addAll(paths.clobbers.getOrDefault(site, Set.of()));
         for (var update : paths.updates.getOrDefault(site, List.of())) writes.add(update.target());
-        for (var binding : paths.arguments.getOrDefault(site, List.of())) {
-            if (binding.callee() != edge.owner()) continue;
-            Var arg = binding.actual(), field = binding.formal();
-            inputs.add(new Binding(arg, field));
-            if (binding.output()) {
-                beforeCall.add(new Binding(callee.snapshots.get(field), arg));
-                afterCall.add(new Binding(field, arg));
-            }
+        fields = paths.flow(site, edge.owner());
+        inputs.addAll(fields.entry.bindings);
+        for (var binding : fields.entry.bindings) {
+            Var snapshot = callee.snapshots.get(binding.to());
+            if (snapshot != null) beforeCall.add(new Binding(snapshot, binding.from()));
         }
+        afterCall.addAll(fields.outputs);
+        for (var binding : fields.outputs) writes.add(binding.to());
         caller.heap.cells.forEach((loc, local) -> {
             if (!callee.heap.carries(edge, loc)) return;
             if (callee.heap.writes.contains(loc)) writes.add(local);
@@ -61,7 +61,7 @@ final class CallBinding {
     }
 
     Octagon arguments(Octagon before, Octagon initial) {
-        return initial.importFacts(before, inputs);
+        return fields.entry.restrict(before, initial.importFacts(before, inputs));
     }
 
     Octagon resume(Octagon before, Return ret, Octagon exit) {
@@ -70,6 +70,12 @@ final class CallBinding {
             post = new ArrayList<>(afterCall);
             post.add(new Binding(ret.getValue(), result));
         }
-        return before.resume(exit, beforeCall, post, writes);
+        var returned = fields.returns.get(ret);
+        if (returned != null) {
+            if (post == afterCall) post = new ArrayList<>(afterCall);
+            post.addAll(returned.bindings);
+        }
+        Octagon resumed = before.resume(exit, beforeCall, post, writes);
+        return returned == null ? resumed : returned.restrict(exit, resumed);
     }
 }

@@ -16,8 +16,10 @@ final class Liveness {
 
     Liveness(Dimensions plan) {
         var cfg = plan.heap.owner.cfg;
-        BitSet pinned = pinned(plan);
         var paths = plan.heap.paths;
+        BitSet pathBits = new BitSet();
+        paths.variables().forEach(v -> include(pathBits, plan, v));
+        BitSet pinned = pinned(plan, pathBits);
         Map<Stmt, BitSet> live = new HashMap<>();
         var order = new ArrayList<Stmt>();
         for (Stmt s : cfg) {
@@ -58,9 +60,18 @@ final class Liveness {
 
         // A future read alone does not justify a path before its first
         // observation. Intersect backward demand with forward availability.
-        BitSet pathBits = new BitSet();
-        paths.variables().forEach(v -> include(pathBits, plan, v));
-        if (!pathBits.isEmpty()) prunePaths(plan, order, live, pathBits);
+        if (!pathBits.isEmpty()) {
+            prunePaths(plan, order, live, pathBits);
+            // A scaled path has exactly the lifetime of its base, including
+            // the temporary output layout at redefinitions.
+            for (int i = 0; i < plan.dims.size(); i++) {
+                var d = plan.dims.get(i);
+                int base = plan.index(d.var());
+                if (d.factor() == 1 || !pathBits.get(base)) continue;
+                pathBits.set(i);
+                for (BitSet bits : live.values()) if (bits.get(base)) bits.set(i);
+            }
+        }
 
         Map<BitSet, Layout> layouts = new HashMap<>();
         for (Stmt s : order) {
@@ -116,8 +127,7 @@ final class Liveness {
                 }
                 Var read = paths.reads.get(s);
                 if (read != null) include(out, plan, read);
-                for (var arg : paths.arguments.getOrDefault(s, List.of()))
-                    if (arg.output()) include(out, plan, arg.actual());
+                for (Var v : paths.generated.getOrDefault(s, Set.of())) include(out, plan, v);
                 for (Stmt next : cfg.getSuccsOf(s)) {
                     BitSet in = available.get(next);
                     int old = in.cardinality();
@@ -146,7 +156,7 @@ final class Liveness {
         if (i >= 0) bits.set(i);
     }
 
-    private static BitSet pinned(Dimensions plan) {
+    private static BitSet pinned(Dimensions plan, BitSet paths) {
         BitSet bits = new BitSet();
         // CallBinding can read these at exit, after the last explicit IR use.
         plan.heap.owner.cfg.getIR().getParams().forEach(v -> include(bits, plan, v));
@@ -155,7 +165,7 @@ final class Liveness {
         // Dropping t and 2t after i = 2*t would lose the proof that i != 3.
         for (int i = 0; i < plan.dims.size(); i++) {
             var d = plan.dims.get(i);
-            if (d.factor() > 1) {
+            if (d.factor() > 1 && !paths.get(plan.index(d.var()))) {
                 bits.set(i);
                 include(bits, plan, d.var());
             }

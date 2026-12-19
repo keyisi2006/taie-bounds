@@ -43,11 +43,13 @@ final class PointsTo {
 
     // A must fact in addition to the may set: every represented reference, if
     // non-null, still denotes its site's most recent allocation. No second Obj.
-    record Refs(Set<Obj> objects, boolean latest) {
-        static final Refs TOP = new Refs(Set.of(Obj.UNKNOWN), false);
-        static final Refs NULL = new Refs(Set.of(), true);
+    // Keep a null alternative separate from the allocation sites. A single
+    // non-null site in a may-set need not identify a formal on every path.
+    record Refs(Set<Obj> objects, boolean latest, boolean nullable) {
+        static final Refs TOP = new Refs(Set.of(Obj.UNKNOWN), false, true);
+        static final Refs NULL = new Refs(Set.of(), true, true);
 
-        static Refs of(Obj obj) { return new Refs(Set.of(obj), true); }
+        static Refs of(Obj obj) { return new Refs(Set.of(obj), true, false); }
         boolean unknown() { return objects.contains(Obj.UNKNOWN); }
 
         Refs join(Refs other) {
@@ -55,11 +57,11 @@ final class PointsTo {
             if (unknown() || other.unknown()) return TOP;
             var union = new LinkedHashSet<>(objects);
             union.addAll(other.objects);
-            return new Refs(Collections.unmodifiableSet(union), latest && other.latest);
+            return new Refs(Collections.unmodifiableSet(union), latest && other.latest, nullable || other.nullable);
         }
 
         Refs retire(Set<Obj> allocated) {
-            return latest && !Collections.disjoint(objects, allocated) ? new Refs(objects, false) : this;
+            return latest && !Collections.disjoint(objects, allocated) ? new Refs(objects, false, nullable) : this;
         }
     }
 
@@ -137,10 +139,10 @@ final class PointsTo {
 
         void set(Var var, Refs value) { write(new Local(var), value); }
 
-        void parameter(Var var) {
+        void parameter(Var var, boolean nullable) {
             Obj obj = Obj.external(var);
             allocations.put(obj, Count.ONE);
-            set(var, Refs.of(obj));
+            set(var, new Refs(Set.of(obj), true, nullable));
         }
 
         Access access(FieldAccess field, JField declaration) {
@@ -163,7 +165,7 @@ final class PointsTo {
 
         Refs load(Access access) {
             if (access.locations.isEmpty()) return Refs.TOP;
-            Refs result = Refs.NULL;
+            Refs result = new Refs(Set.of(), true, false);
             for (var loc : access.locations) result = result.join(read(loc));
             return result;
         }
@@ -221,7 +223,7 @@ final class PointsTo {
             result.allocatedHere.addAll(exit.allocatedHere);
             refs.forEach((loc, value) -> {
                 if (loc instanceof Local) result.write(loc, exit.exceptional
-                        ? new Refs(value.objects, false) : value.retire(exit.allocatedHere));
+                        ? new Refs(value.objects, false, value.nullable) : value.retire(exit.allocatedHere));
             });
             return result;
         }
@@ -230,7 +232,7 @@ final class PointsTo {
             if (exceptional || value.unknown() || allocations.keySet().containsAll(value.objects)) return value;
             var retained = new LinkedHashSet<>(value.objects);
             retained.retainAll(allocations.keySet());
-            return new Refs(Collections.unmodifiableSet(retained), value.latest);
+            return new Refs(Collections.unmodifiableSet(retained), value.latest, value.nullable);
         }
 
         private boolean absent(Loc loc) {

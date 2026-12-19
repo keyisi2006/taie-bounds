@@ -231,12 +231,15 @@ final class Octagon {
     /** A load observes both the selected heap cell(s) and the current path.
      * Intersect their facts without overwriting either source on a repeated read. */
     Octagon equate(Var x, Var y) {
-        int i = space.node(x), j = space.node(y);
-        if (i < 0 || j < 0 || (bound(i, j) <= 0 && bound(j, i) <= 0)) return this;
-        Octagon out = copy();
-        out.constrain(i, j, 0);
-        out.constrain(j, i, 0);
-        return out.close();
+        Octagon out = null;
+        for (int i = 0; i < n; i += 2) if (space.dim(i).var() == x) {
+            int j = space.node(y, space.dim(i).factor());
+            if (j < 0 || (bound(i, j) <= 0 && bound(j, i) <= 0)) continue;
+            if (out == null) out = copy();
+            out.constrain(i, j, 0);
+            out.constrain(j, i, 0);
+        }
+        return out == null ? this : out.close();
     }
 
     Octagon forget(Var x) { return assign(x, type(x)); }

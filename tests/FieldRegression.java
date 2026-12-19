@@ -78,8 +78,7 @@ public class FieldRegression extends Regression {
         expect(intra, "UNKNOWN", "take", "factory");
         expect(statuses(dir, "fields-all"), "UNKNOWN", "take", "circular");
         var merged = statuses(dir, "fields-merged");
-        expect(merged, "UNKNOWN", "take");
-        expect(merged, "SAFE", "circular", "factory");
+        expect(merged, "SAFE", "take", "conditional", "circular", "factory");
         expect(merged, "SAFE,UNKNOWN", "independent", "resize", "reserve", "reuseSite");
         System.out.println("PASS: 25 field accesses, aliases, loops, implicit initialization, 13 JVM witnesses");
     }
