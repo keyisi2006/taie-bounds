@@ -1,0 +1,1222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Tai-e Bounds · 数组越界分析报告</title>
+<style>
+:root {
+  --bg: #f5f7fb;
+  --surface: #ffffff;
+  --surface-alt: #f8fafc;
+  --surface-hover: #f1f5f9;
+  --border: #e2e8f0;
+  --border-strong: #cbd5e1;
+  --ink: #0f172a;
+  --ink-muted: #475569;
+  --ink-subtle: #64748b;
+
+  --unsafe: #dc2626;
+  --unsafe-strong: #991b1b;
+  --unsafe-bg: #fef2f2;
+  --unsafe-border: #fecaca;
+  --unsafe-line: rgba(220, 38, 38, 0.11);
+
+  --unknown: #d97706;
+  --unknown-strong: #92400e;
+  --unknown-bg: #fffbeb;
+  --unknown-border: #fde68a;
+  --unknown-line: rgba(217, 119, 6, 0.12);
+
+  --safe: #059669;
+  --safe-strong: #065f46;
+  --safe-bg: #ecfdf5;
+  --safe-border: #a7f3d0;
+  --safe-line: rgba(5, 150, 105, 0.09);
+
+  --unreach: #64748b;
+  --unreach-bg: #f1f5f9;
+  --unreach-border: #cbd5e1;
+
+  --smt: #0284c7;
+  --smt-bg: #e0f2fe;
+  --smt-border: #bae6fd;
+
+  --verified: #6d28d9;
+  --verified-bg: #f5f3ff;
+  --verified-border: #ddd6fe;
+
+  --code-bg: #0f172a;
+  --code-ink: #e2e8f0;
+  --code-gutter: #64748b;
+  --code-border: #1e293b;
+  --code-hi-unsafe: rgba(239, 68, 68, 0.24);
+  --code-hi-unknown: rgba(245, 158, 11, 0.24);
+  --code-hi-safe: rgba(16, 185, 129, 0.20);
+  --code-hi-unreach: rgba(148, 163, 184, 0.16);
+
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.07);
+  --radius: 12px;
+  --radius-sm: 8px;
+  --font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+[data-theme="dark"] {
+  --bg: #0b1120;
+  --surface: #111827;
+  --surface-alt: #161f33;
+  --surface-hover: #1e293b;
+  --border: #1f2937;
+  --border-strong: #334155;
+  --ink: #f1f5f9;
+  --ink-muted: #cbd5e1;
+  --ink-subtle: #94a3b8;
+
+  --unsafe: #f87171;
+  --unsafe-strong: #fecaca;
+  --unsafe-bg: rgba(220, 38, 38, 0.15);
+  --unsafe-border: rgba(248, 113, 113, 0.35);
+  --unsafe-line: rgba(248, 113, 113, 0.18);
+
+  --unknown: #fbbf24;
+  --unknown-strong: #fde68a;
+  --unknown-bg: rgba(217, 119, 6, 0.16);
+  --unknown-border: rgba(251, 191, 36, 0.35);
+  --unknown-line: rgba(251, 191, 36, 0.18);
+
+  --safe: #34d399;
+  --safe-strong: #a7f3d0;
+  --safe-bg: rgba(5, 150, 105, 0.14);
+  --safe-border: rgba(52, 211, 153, 0.32);
+  --safe-line: rgba(52, 211, 153, 0.14);
+
+  --unreach: #94a3b8;
+  --unreach-bg: rgba(148, 163, 184, 0.12);
+  --unreach-border: rgba(148, 163, 184, 0.28);
+
+  --smt: #38bdf8;
+  --smt-bg: rgba(2, 132, 199, 0.18);
+  --smt-border: rgba(56, 189, 248, 0.35);
+
+  --verified: #c4b5fd;
+  --verified-bg: rgba(139, 92, 246, 0.18);
+  --verified-border: rgba(196, 181, 253, 0.38);
+
+  --code-bg: #070c17;
+  --code-ink: #e2e8f0;
+  --code-gutter: #64748b;
+  --code-border: #1e293b;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-md: 0 6px 16px rgba(0, 0, 0, 0.45);
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink); font-family: var(--font-sans); font-size: 14px; line-height: 1.55; }
+button, input, select { font-family: inherit; font-size: inherit; color: inherit; }
+
+.shell { max-width: 1280px; margin: 0 auto; padding: 20px 24px 64px; }
+
+/* Header */
+.topbar {
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  margin-bottom: 20px;
+}
+.brand { display: flex; align-items: center; gap: 12px; }
+.brand-mark {
+  width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center;
+  background: linear-gradient(135deg, #1d4ed8, #0284c7); color: #fff; font-weight: 800;
+  font-family: var(--font-mono); font-size: 15px; box-shadow: var(--shadow-sm);
+}
+.brand h1 { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.01em; }
+.brand .meta { font-size: 12px; color: var(--ink-subtle); }
+
+.top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.seg {
+  display: inline-flex; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 10px; padding: 3px; box-shadow: var(--shadow-sm);
+}
+.seg button {
+  border: none; background: transparent; padding: 6px 12px; border-radius: 7px;
+  cursor: pointer; font-weight: 600; font-size: 13px; color: var(--ink-muted); transition: all 0.15s;
+}
+.seg button.active { background: var(--ink); color: var(--surface); }
+.btn {
+  border: 1px solid var(--border); background: var(--surface); padding: 7px 12px;
+  border-radius: 9px; cursor: pointer; font-weight: 500; font-size: 13px;
+  display: inline-flex; align-items: center; gap: 6px; box-shadow: var(--shadow-sm);
+  transition: background 0.15s, border-color 0.15s;
+}
+.btn:hover { background: var(--surface-hover); border-color: var(--border-strong); }
+
+/* KPI Strip */
+.kpi-grid {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px;
+}
+@media (max-width: 820px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.kpi {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px 18px; cursor: pointer; position: relative; overflow: hidden;
+  box-shadow: var(--shadow-sm); transition: transform 0.12s, box-shadow 0.12s, border-color 0.12s;
+  text-align: left;
+}
+.kpi:hover { transform: translateY(-1px); box-shadow: var(--shadow-md); }
+.kpi::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 4px; }
+.kpi.unsafe::before { background: var(--unsafe); }
+.kpi.unknown::before { background: var(--unknown); }
+.kpi.safe::before { background: var(--safe); }
+.kpi.unreach::before { background: var(--unreach); }
+.kpi.unsafe.has-items { background: linear-gradient(180deg, var(--unsafe-bg) 0%, var(--surface) 65%); border-color: var(--unsafe-border); }
+.kpi.unknown.has-items { background: linear-gradient(180deg, var(--unknown-bg) 0%, var(--surface) 65%); border-color: var(--unknown-border); }
+.kpi.selected { outline: 2px solid var(--ink); outline-offset: 1px; }
+.kpi-label { font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; display: flex; align-items: center; justify-content: space-between; }
+.kpi.unsafe .kpi-label { color: var(--unsafe); }
+.kpi.unknown .kpi-label { color: var(--unknown); }
+.kpi.safe .kpi-label { color: var(--safe); }
+.kpi.unreach .kpi-label { color: var(--unreach); }
+.kpi-num { font-size: 32px; font-weight: 800; line-height: 1.15; margin: 6px 0 4px; font-variant-numeric: tabular-nums; }
+.kpi-sub { font-size: 12px; color: var(--ink-subtle); }
+
+/* Pipeline & Distribution */
+.pipeline-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 14px 18px; margin-bottom: 18px; box-shadow: var(--shadow-sm);
+}
+.dist-bar {
+  height: 10px; border-radius: 99px; overflow: hidden; display: flex; background: var(--surface-hover);
+  margin-bottom: 12px;
+}
+.dist-seg { height: 100%; transition: width 0.25s; }
+.dist-seg.unsafe { background: var(--unsafe); }
+.dist-seg.unknown { background: var(--unknown); }
+.dist-seg.safe2 { background: var(--safe); }
+.dist-seg.safe3 { background: var(--smt); }
+.dist-seg.unreach { background: var(--unreach); }
+
+.stage-flow {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12.5px; color: var(--ink-muted);
+}
+.stage-node {
+  display: inline-flex; align-items: center; gap: 8px; padding: 6px 11px;
+  border-radius: 8px; background: var(--surface-alt); border: 1px solid var(--border);
+}
+.stage-node strong { color: var(--ink); font-weight: 600; }
+.stage-arrow { color: var(--ink-subtle); font-weight: 700; }
+
+/* Filter Bar */
+.toolbar {
+  position: sticky; top: 0; z-index: 20; background: var(--bg); padding: 10px 0 12px;
+  border-bottom: 1px solid var(--border); margin-bottom: 16px;
+}
+.toolbar-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.toolbar-row + .toolbar-row { margin-top: 8px; }
+.pill {
+  border: 1px solid var(--border); background: var(--surface); padding: 5px 11px;
+  border-radius: 999px; cursor: pointer; font-size: 12.5px; font-weight: 600;
+  color: var(--ink-muted); transition: all 0.14s; display: inline-flex; align-items: center; gap: 5px;
+}
+.pill:hover { border-color: var(--border-strong); background: var(--surface-hover); }
+.pill.active { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+.pill.p-unsafe.active { background: var(--unsafe); border-color: var(--unsafe); color: #fff; }
+.pill.p-unknown.active { background: var(--unknown); border-color: var(--unknown); color: #fff; }
+.pill.p-safe.active { background: var(--safe); border-color: var(--safe); color: #fff; }
+.pill.p-unreach.active { background: var(--unreach); border-color: var(--unreach); color: #fff; }
+.pill .cnt { opacity: 0.78; font-variant-numeric: tabular-nums; font-size: 11.5px; }
+
+.select, .search {
+  border: 1px solid var(--border); background: var(--surface); border-radius: 8px;
+  padding: 6px 10px; font-size: 13px; outline: none;
+}
+.select:focus, .search:focus { border-color: var(--smt); box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.15); }
+.search { flex: 1 1 220px; min-width: 180px; }
+.spacer { flex: 1; }
+.result-count { font-size: 12.5px; color: var(--ink-subtle); font-variant-numeric: tabular-nums; }
+
+/* Section Headers */
+.sec-head {
+  display: flex; align-items: center; gap: 8px; margin: 22px 0 10px;
+  font-size: 13px; font-weight: 700; letter-spacing: 0.02em; text-transform: uppercase;
+}
+.sec-head.UNSAFE { color: var(--unsafe); }
+.sec-head.UNKNOWN { color: var(--unknown); }
+.sec-head.SAFE { color: var(--safe); }
+.sec-head.UNREACHABLE { color: var(--unreach); }
+.sec-line { flex: 1; height: 1px; background: var(--border); }
+
+/* Finding Cards */
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  margin-bottom: 10px; overflow: hidden; box-shadow: var(--shadow-sm);
+  border-left-width: 4px; transition: border-color 0.15s, box-shadow 0.15s;
+}
+.card:hover { box-shadow: var(--shadow-md); }
+.card.UNSAFE { border-left-color: var(--unsafe); border-color: var(--unsafe-border); border-left-width: 5px; }
+.card.UNKNOWN { border-left-color: var(--unknown); border-color: var(--unknown-border); border-left-width: 5px; }
+.card.SAFE { border-left-color: var(--safe); }
+.card.UNREACHABLE { border-left-color: var(--unreach); opacity: 0.85; }
+
+.card-head {
+  width: 100%; border: none; background: transparent; padding: 12px 16px; cursor: pointer;
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; text-align: left;
+}
+.card.UNSAFE .card-head { background: linear-gradient(90deg, var(--unsafe-bg) 0%, transparent 45%); }
+.card.UNKNOWN .card-head { background: linear-gradient(90deg, var(--unknown-bg) 0%, transparent 45%); }
+.card-head:hover { background: var(--surface-hover); }
+.card-main { min-width: 0; flex: 1; }
+.card-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.method-name { font-family: var(--font-mono); font-weight: 700; font-size: 13.5px; color: var(--ink); }
+.loc-tag { font-family: var(--font-mono); font-size: 12px; color: var(--ink-subtle); }
+.card-preview { margin-top: 4px; font-size: 13px; color: var(--ink-muted); }
+.card.UNSAFE .card-preview { color: var(--unsafe-strong); font-weight: 500; }
+.card.UNKNOWN .card-preview { color: var(--unknown-strong); font-weight: 500; }
+
+.card-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; flex-shrink: 0; }
+.badge {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 6px;
+  font-size: 11.5px; font-weight: 700; letter-spacing: 0.02em; white-space: nowrap;
+}
+.b-UNSAFE { background: var(--unsafe); color: #fff; }
+.b-UNKNOWN { background: var(--unknown); color: #fff; }
+.b-SAFE { background: var(--safe-bg); color: var(--safe-strong); border: 1px solid var(--safe-border); }
+.b-UNREACHABLE { background: var(--unreach-bg); color: var(--unreach); border: 1px solid var(--unreach-border); }
+.b-stage3 { background: var(--smt-bg); color: var(--smt); border: 1px solid var(--smt-border); }
+.b-stage2 { background: var(--surface-alt); color: var(--ink-subtle); border: 1px solid var(--border); }
+.b-verified { background: var(--verified-bg); color: var(--verified); border: 1px solid var(--verified-border); }
+.b-skipped { background: var(--unknown-bg); color: var(--unknown-strong); border: 1px solid var(--unknown-border); }
+.b-suite { background: var(--surface-alt); color: var(--ink-muted); border: 1px solid var(--border); font-weight: 600; }
+.chev { font-size: 12px; color: var(--ink-subtle); transition: transform 0.16s; margin-left: 4px; }
+.card.open .chev { transform: rotate(90deg); }
+
+/* Drawer Body */
+.drawer { display: none; border-top: 1px solid var(--border); padding: 16px 18px; background: var(--surface-alt); }
+.card.open .drawer { display: block; }
+.drawer-grid { display: grid; gap: 14px; }
+
+.callout {
+  padding: 11px 14px; border-radius: var(--radius-sm); border: 1px solid var(--border);
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.callout.UNSAFE { background: var(--unsafe-bg); border-color: var(--unsafe-border); color: var(--unsafe-strong); }
+.callout.UNKNOWN { background: var(--unknown-bg); border-color: var(--unknown-border); color: var(--unknown-strong); }
+.callout.SAFE { background: var(--safe-bg); border-color: var(--safe-border); color: var(--safe-strong); }
+.callout.UNREACHABLE { background: var(--unreach-bg); border-color: var(--unreach-border); color: var(--ink-muted); }
+
+.kv-row { display: flex; gap: 10px; flex-wrap: wrap; }
+.kv {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+  padding: 6px 11px; font-size: 12px;
+}
+.kv span { color: var(--ink-subtle); display: block; font-size: 11px; }
+.kv strong { font-family: var(--font-mono); font-size: 13px; color: var(--ink); }
+.kv.danger strong { color: var(--unsafe); }
+
+/* Code Blocks */
+.code-box {
+  background: var(--code-bg); color: var(--code-ink); border: 1px solid var(--code-border);
+  border-radius: var(--radius-sm); overflow: hidden;
+}
+.code-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 12px; background: rgba(255, 255, 255, 0.04); border-bottom: 1px solid var(--code-border);
+  font-size: 12px; color: #94a3b8; font-family: var(--font-mono);
+}
+.code-head button {
+  background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #e2e8f0; border-radius: 6px; padding: 3px 9px; font-size: 11.5px; cursor: pointer;
+}
+.code-head button:hover { background: rgba(255, 255, 255, 0.16); }
+.code-pre { margin: 0; padding: 10px 0; overflow-x: auto; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6; }
+.code-line { display: flex; padding: 0 12px; white-space: pre; }
+.code-line.hi-UNSAFE { background: var(--code-hi-unsafe); }
+.code-line.hi-UNKNOWN { background: var(--code-hi-unknown); }
+.code-line.hi-SAFE { background: var(--code-hi-safe); }
+.code-line.hi-UNREACHABLE { background: var(--code-hi-unreach); }
+.ln { width: 42px; flex-shrink: 0; text-align: right; padding-right: 12px; color: var(--code-gutter); user-select: none; }
+.tok-hi { border-bottom: 2px solid currentColor; font-weight: 700; border-radius: 2px; padding: 0 1px; }
+.tok-hi.UNSAFE { color: #fca5a5; border-color: #ef4444; background: rgba(239, 68, 68, 0.25); }
+.tok-hi.UNKNOWN { color: #fde68a; border-color: #f59e0b; background: rgba(245, 158, 11, 0.25); }
+.tok-hi.SAFE { color: #6ee7b7; border-color: #10b981; }
+
+.repro-pre { margin: 0; padding: 12px 14px; overflow-x: auto; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6; color: #7dd3fc; white-space: pre; }
+
+/* Stack & Context Table */
+.stack-chain { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-family: var(--font-mono); font-size: 12px; }
+.stack-frame {
+  padding: 3px 8px; border-radius: 6px; background: var(--surface); border: 1px solid var(--border); color: var(--ink-muted);
+}
+.stack-frame.leaf { border-color: var(--unsafe-border); background: var(--unsafe-bg); color: var(--unsafe-strong); font-weight: 700; }
+
+.ctx-wrap { display: grid; gap: 6px; }
+.ctx-hint { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--ink-subtle); }
+.ctx-table {
+  width: 100%; border-collapse: collapse; font-size: 12.5px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); overflow: hidden;
+}
+.ctx-table th, .ctx-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+.ctx-table th { background: var(--surface-hover); font-size: 11.5px; color: var(--ink-subtle); font-weight: 700; }
+.ctx-table tr:last-child td { border-bottom: none; }
+.ctx-table td.mono { font-family: var(--font-mono); font-size: 12px; }
+.ctx-row { cursor: pointer; transition: background 0.12s; }
+.ctx-row.UNSAFE { background: linear-gradient(90deg, var(--unsafe-bg) 0%, transparent 50%); }
+.ctx-row.UNKNOWN { background: linear-gradient(90deg, var(--unknown-bg) 0%, transparent 50%); }
+.ctx-row:hover { background: var(--surface-hover); }
+.ctx-chev-cell { width: 26px; text-align: center !important; color: var(--ink-subtle); user-select: none; }
+.ctx-chev { display: inline-block; transition: transform 0.15s; font-size: 12px; }
+.ctx-row.open .ctx-chev { transform: rotate(90deg); }
+.ctx-detail-cell {
+  padding: 14px 16px 16px 32px !important; background: var(--surface-alt);
+  border-bottom: 1px solid var(--border);
+}
+.ctx-summary-cell { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+.part-list { display: grid; gap: 12px; }
+.part-card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  border-left-width: 4px; padding: 12px 14px; display: grid; gap: 10px;
+}
+.part-card.UNSAFE { border-left-color: var(--unsafe); border-color: var(--unsafe-border); border-left-width: 4px; }
+.part-card.UNKNOWN { border-left-color: var(--unknown); border-color: var(--unknown-border); border-left-width: 4px; }
+.part-card.SAFE { border-left-color: var(--safe); }
+.part-card.UNREACHABLE { border-left-color: var(--unreach); }
+.part-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.part-title { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 12.5px; }
+.src-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+details.raw-json { font-size: 12px; color: var(--ink-subtle); }
+details.raw-json summary { cursor: pointer; user-select: none; }
+details.raw-json pre {
+  margin: 6px 0 0; padding: 8px 10px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 6px; overflow-x: auto; font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-muted);
+}
+
+/* Source Browser View */
+.source-layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 860px) { .source-layout { grid-template-columns: 1fr; } }
+.file-list {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 8px; box-shadow: var(--shadow-sm); position: sticky; top: 16px;
+}
+.file-item {
+  width: 100%; border: none; background: transparent; padding: 8px 10px; border-radius: 8px;
+  cursor: pointer; text-align: left; display: flex; flex-direction: column; gap: 3px;
+}
+.file-item:hover { background: var(--surface-hover); }
+.file-item.active { background: var(--ink); color: var(--surface); }
+.file-item .fname { font-family: var(--font-mono); font-size: 12.5px; font-weight: 600; word-break: break-all; }
+.file-item .fstats { display: flex; gap: 6px; font-size: 11px; }
+.file-item.active .fstats { opacity: 0.9; }
+
+.source-pane {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  overflow: hidden; box-shadow: var(--shadow-sm);
+}
+.source-pane-head {
+  padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex;
+  align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.source-pane-head h2 { margin: 0; font-family: var(--font-mono); font-size: 14px; }
+.src-table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 12.5px; }
+.src-row td { padding: 1px 10px; vertical-align: top; }
+.src-row .src-ln { width: 48px; text-align: right; color: var(--ink-subtle); user-select: none; border-right: 1px solid var(--border); }
+.src-row .src-code { white-space: pre; overflow-x: auto; padding-left: 14px; }
+.src-row.annotated { cursor: pointer; }
+.src-row.annotated.sev-UNSAFE { background: var(--unsafe-line); }
+.src-row.annotated.sev-UNKNOWN { background: var(--unknown-line); }
+.src-row.annotated.sev-SAFE { background: var(--safe-line); }
+.src-row.annotated:hover { filter: brightness(0.97); }
+.inline-pills { display: inline-flex; gap: 5px; margin-left: 12px; vertical-align: middle; font-family: var(--font-sans); }
+.inline-drawer-cell { padding: 10px 16px 14px 62px !important; background: var(--surface-alt); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); font-family: var(--font-sans); }
+
+.empty { text-align: center; padding: 48px 20px; color: var(--ink-subtle); background: var(--surface); border: 1px dashed var(--border-strong); border-radius: var(--radius); }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">TB</div>
+      <div>
+        <h1 id="report-title">Tai-e Bounds · 数组越界分析报告</h1>
+        <div class="meta" id="report-meta"></div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <div class="seg" role="tablist">
+        <button id="tab-findings" class="active" type="button">问题列表</button>
+        <button id="tab-sources" type="button">源码视图</button>
+      </div>
+      <button id="theme-toggle" class="btn" type="button">深色模式</button>
+    </div>
+  </header>
+
+  <section class="kpi-grid" id="kpi-grid"></section>
+  <section class="pipeline-card" id="pipeline-card"></section>
+
+  <main id="view-findings">
+    <div class="toolbar">
+      <div class="toolbar-row" id="status-pills"></div>
+      <div class="toolbar-row">
+        <select id="filter-stage" class="select">
+          <option value="ALL">全部阶段 / 验证</option>
+          <option value="STAGE2">Stage 2 · Octagon</option>
+          <option value="STAGE3">Stage 3 · SMT</option>
+          <option value="VERIFIED">JVM 重放已验证</option>
+          <option value="MULTI_CTX">多上下文访问点</option>
+        </select>
+        <select id="filter-suite" class="select hidden"></select>
+        <select id="filter-class" class="select"></select>
+        <input id="filter-search" class="search" type="search" placeholder="搜索类名、方法、文件、原因或源码…">
+        <button id="btn-expand-all" class="btn" type="button">全部展开</button>
+        <button id="btn-collapse-all" class="btn" type="button">全部折叠</button>
+        <span class="result-count" id="result-count"></span>
+      </div>
+    </div>
+    <div id="findings-container"></div>
+  </main>
+
+  <main id="view-sources" class="hidden">
+    <div class="source-layout">
+      <aside class="file-list" id="file-list"></aside>
+      <section class="source-pane" id="source-pane"></section>
+    </div>
+  </main>
+</div>
+
+<script id="report-data" type="application/json">/*__REPORT_DATA__*/</script>
+<script>
+(function () {
+  const DATA = JSON.parse(document.getElementById("report-data").textContent);
+
+  const state = {
+    view: "findings",
+    status: "ALL",       // ALL | PROBLEMS | UNSAFE | UNKNOWN | SAFE | UNREACHABLE
+    stage: "ALL",
+    suite: "ALL",
+    sourceSuite: "ALL",
+    cls: "ALL",
+    query: "",
+    openIds: new Set(),
+    activeFile: null,
+    openSourceLines: new Set()
+  };
+
+  // Auto-expand the first UNSAFE/UNKNOWN card so the context table is immediately visible.
+  let autoCount = 0;
+  for (const f of DATA.findings) {
+    if ((f.status === "UNSAFE" || f.status === "UNKNOWN") && autoCount < 1) {
+      state.openIds.add(f.id);
+      autoCount++;
+    }
+  }
+
+  function el(tag, attrs, children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === null || v === undefined || v === false) continue;
+        if (k === "className") node.className = v;
+        else if (k === "text") node.textContent = v;
+        else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
+        else node.setAttribute(k, v === true ? "" : String(v));
+      }
+    }
+    if (children) {
+      const list = Array.isArray(children) ? children : [children];
+      for (const c of list) {
+        if (c === null || c === undefined || c === false) continue;
+        node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+      }
+    }
+    return node;
+  }
+
+  function copyText(text, btn) {
+    const done = () => {
+      const prev = btn.textContent;
+      btn.textContent = "已复制 ✓";
+      setTimeout(() => { btn.textContent = prev; }, 1400);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done));
+    } else {
+      fallbackCopy(text, done);
+    }
+  }
+
+  function fallbackCopy(text, done) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand("copy"); done(); } catch (_) {}
+    document.body.removeChild(ta);
+  }
+
+  function statusLabel(st) {
+    if (st === "UNSAFE") return "✖ UNSAFE";
+    if (st === "UNKNOWN") return "▲ WARN";
+    if (st === "SAFE") return "✓ SAFE";
+    return "⊘ UNREACHABLE";
+  }
+
+  function initTheme() {
+    const saved = localStorage.getItem("taie-bounds-theme");
+    const theme = saved || "light";
+    applyTheme(theme);
+    document.getElementById("theme-toggle").addEventListener("click", () => {
+      const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      applyTheme(next);
+      localStorage.setItem("taie-bounds-theme", next);
+    });
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute("data-theme", theme);
+    document.getElementById("theme-toggle").textContent = theme === "dark" ? "浅色模式" : "深色模式";
+  }
+
+  function renderHeader() {
+    document.title = "Tai-e Bounds · " + DATA.title;
+    document.getElementById("report-title").textContent = "Tai-e Bounds · " + DATA.title;
+    const suiteDesc = DATA.suites.length > 1 ? DATA.suites.length + " 组样例 · " : "";
+    document.getElementById("report-meta").textContent =
+      suiteDesc + "共 " + DATA.stats.total + " 个数组访问点 · 生成于 " + DATA.generatedAt;
+  }
+
+  function renderKpis() {
+    const s = DATA.stats;
+    const grid = document.getElementById("kpi-grid");
+    grid.textContent = "";
+    const cards = [
+      {
+        key: "UNSAFE", cls: "unsafe" + (s.unsafe > 0 ? " has-items" : ""),
+        label: "✖ UNSAFE · 严重越界", num: s.unsafe,
+        sub: s.witnessCount > 0
+          ? s.verifiedWitnesses + "/" + s.witnessCount + " 条反例 JVM 重放已验证"
+            + (s.skippedWitnesses > 0 ? "（" + s.skippedWitnesses + " 条超大数组跳过）" : "")
+          : "未发现越界反例"
+      },
+      {
+        key: "UNKNOWN", cls: "unknown" + (s.unknown > 0 ? " has-items" : ""),
+        label: "▲ UNKNOWN · 警告未决", num: s.unknown,
+        sub: s.unknown > 0 ? "存在未建模调用、外部对象或预算截断" : "无未决警告"
+      },
+      {
+        key: "SAFE", cls: "safe",
+        label: "✓ SAFE · 已证明安全", num: s.safe,
+        sub: "Stage 2 Octagon: " + s.safeStage2 + " · Stage 3 SMT: " + s.safeStage3
+      },
+      {
+        key: "UNREACHABLE", cls: "unreach",
+        label: "⊘ UNREACHABLE · 不可达", num: s.unreachable,
+        sub: "当前入口与调用模型下不可到达"
+      }
+    ];
+    for (const c of cards) {
+      const card = el("button", {
+        type: "button",
+        className: "kpi " + c.cls + (state.status === c.key ? " selected" : ""),
+        onClick: () => {
+          state.status = state.status === c.key ? "ALL" : c.key;
+          switchView("findings");
+          renderAll();
+        }
+      }, [
+        el("div", { className: "kpi-label", text: c.label }),
+        el("div", { className: "kpi-num", text: String(c.num) }),
+        el("div", { className: "kpi-sub", text: c.sub })
+      ]);
+      grid.appendChild(card);
+    }
+  }
+
+  function renderPipeline() {
+    const s = DATA.stats;
+    const card = document.getElementById("pipeline-card");
+    card.textContent = "";
+    const pct = (n) => s.total > 0 ? (n * 100 / s.total).toFixed(2) + "%" : "0%";
+    const bar = el("div", { className: "dist-bar" }, [
+      el("div", { className: "dist-seg unsafe", style: "width:" + pct(s.unsafe), title: "UNSAFE: " + s.unsafe }),
+      el("div", { className: "dist-seg unknown", style: "width:" + pct(s.unknown), title: "UNKNOWN: " + s.unknown }),
+      el("div", { className: "dist-seg safe2", style: "width:" + pct(s.safeStage2), title: "SAFE (Stage 2): " + s.safeStage2 }),
+      el("div", { className: "dist-seg safe3", style: "width:" + pct(s.safeStage3), title: "SAFE (Stage 3 SMT): " + s.safeStage3 }),
+      el("div", { className: "dist-seg unreach", style: "width:" + pct(s.unreachable), title: "UNREACHABLE: " + s.unreachable })
+    ]);
+    const flow = el("div", { className: "stage-flow" }, [
+      el("div", { className: "stage-node" }, [
+        el("strong", { text: "Stage 1+2 指针与扩展 Octagon" }),
+        el("span", { text: s.safeStage2 + " 安全 · " + s.unreachable + " 不可达" })
+      ]),
+      el("span", { className: "stage-arrow", text: "→" }),
+      el("div", { className: "stage-node" }, [
+        el("strong", { text: "Stage 3 定向 BV32 + Z3" }),
+        el("span", { text: s.smtTargets + " 个精化目标 → " + s.unsafe + " 越界 · " + s.safeStage3 + " 补充安全 · " + s.unknown + " 未决" })
+      ]),
+      s.witnessCount > 0 ? el("span", { className: "stage-arrow", text: "→" }) : null,
+      s.witnessCount > 0 ? el("div", { className: "stage-node" }, [
+        el("strong", { text: "隔离 JVM 重放" }),
+        el("span", { text: s.verifiedWitnesses + " VERIFIED" + (s.skippedWitnesses > 0 ? " · " + s.skippedWitnesses + " SKIPPED" : "") })
+      ]) : null
+    ]);
+    card.appendChild(bar);
+    card.appendChild(flow);
+  }
+
+  function initFilters() {
+    const suiteSel = document.getElementById("filter-suite");
+    if (DATA.suites.length > 1) {
+      suiteSel.classList.remove("hidden");
+      suiteSel.appendChild(el("option", { value: "ALL", text: "全部样例组 (" + DATA.suites.length + ")" }));
+      for (const s of DATA.suites) suiteSel.appendChild(el("option", { value: s, text: s }));
+      suiteSel.addEventListener("change", () => { state.suite = suiteSel.value; renderFindings(); });
+    }
+    const clsSel = document.getElementById("filter-class");
+    const classes = [...new Set(DATA.findings.map(f => f.className))].sort();
+    clsSel.appendChild(el("option", { value: "ALL", text: "全部类 (" + classes.length + ")" }));
+    for (const c of classes) clsSel.appendChild(el("option", { value: c, text: c }));
+    clsSel.addEventListener("change", () => { state.cls = clsSel.value; renderFindings(); });
+
+    const stageSel = document.getElementById("filter-stage");
+    stageSel.addEventListener("change", () => { state.stage = stageSel.value; renderFindings(); });
+
+    const search = document.getElementById("filter-search");
+    search.addEventListener("input", () => { state.query = search.value.trim().toLowerCase(); renderFindings(); });
+
+    document.getElementById("btn-expand-all").addEventListener("click", () => {
+      for (const f of filteredFindings()) state.openIds.add(f.id);
+      renderFindings();
+    });
+    document.getElementById("btn-collapse-all").addEventListener("click", () => {
+      state.openIds.clear();
+      renderFindings();
+    });
+
+    document.getElementById("tab-findings").addEventListener("click", () => switchView("findings"));
+    document.getElementById("tab-sources").addEventListener("click", () => switchView("sources"));
+  }
+
+  function renderStatusPills() {
+    const s = DATA.stats;
+    const box = document.getElementById("status-pills");
+    box.textContent = "";
+    const problems = s.unsafe + s.unknown;
+    const pills = [
+      { key: "ALL", cls: "", label: "全部", count: s.total },
+      { key: "PROBLEMS", cls: "p-unsafe", label: "仅看问题 (UNSAFE + WARN)", count: problems },
+      { key: "UNSAFE", cls: "p-unsafe", label: "✖ UNSAFE", count: s.unsafe },
+      { key: "UNKNOWN", cls: "p-unknown", label: "▲ UNKNOWN", count: s.unknown },
+      { key: "SAFE", cls: "p-safe", label: "✓ SAFE", count: s.safe },
+      { key: "UNREACHABLE", cls: "p-unreach", label: "⊘ UNREACHABLE", count: s.unreachable }
+    ];
+    for (const p of pills) {
+      box.appendChild(el("button", {
+        type: "button",
+        className: "pill " + p.cls + (state.status === p.key ? " active" : ""),
+        onClick: () => { state.status = p.key; renderAll(); }
+      }, [
+        el("span", { text: p.label }),
+        el("span", { className: "cnt", text: String(p.count) })
+      ]));
+    }
+  }
+
+  function filteredFindings() {
+    return DATA.findings.filter(f => {
+      if (state.status === "PROBLEMS" && f.status !== "UNSAFE" && f.status !== "UNKNOWN") return false;
+      if (state.status !== "ALL" && state.status !== "PROBLEMS" && f.status !== state.status) return false;
+      if (state.suite !== "ALL" && f.suite !== state.suite) return false;
+      if (state.cls !== "ALL" && f.className !== state.cls) return false;
+      if (state.stage === "STAGE2" && f.stage !== "STAGE2") return false;
+      if (state.stage === "STAGE3" && f.stage !== "STAGE3") return false;
+      if (state.stage === "VERIFIED" && f.verification !== "VERIFIED") return false;
+      if (state.stage === "MULTI_CTX" && f.contexts.length <= 1) return false;
+      if (state.query) {
+        const hay = (f.methodDisplay + " " + f.className + " " + (f.sourceFile || "") + " "
+          + f.note + " " + f.summary + " " + (f.sourceLine || "")).toLowerCase();
+        if (!hay.includes(state.query)) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderFindings() {
+    const list = filteredFindings();
+    document.getElementById("result-count").textContent = "显示 " + list.length + " / " + DATA.findings.length + " 条";
+    const container = document.getElementById("findings-container");
+    container.textContent = "";
+    if (list.length === 0) {
+      container.appendChild(el("div", { className: "empty", text: "没有符合当前筛选条件的数组访问点。" }));
+      return;
+    }
+
+    const groups = [
+      { key: "UNSAFE", title: "✖ 严重问题 · UNSAFE" },
+      { key: "UNKNOWN", title: "▲ 警告 · UNKNOWN" },
+      { key: "SAFE", title: "✓ 已证明安全 · SAFE" },
+      { key: "UNREACHABLE", title: "⊘ 不可达 · UNREACHABLE" }
+    ];
+    for (const g of groups) {
+      const items = list.filter(f => f.status === g.key);
+      if (items.length === 0) continue;
+      container.appendChild(el("div", { className: "sec-head " + g.key }, [
+        el("span", { text: g.title + " (" + items.length + ")" }),
+        el("span", { className: "sec-line" })
+      ]));
+      for (const f of items) {
+        container.appendChild(buildFindingCard(f));
+      }
+    }
+  }
+
+  function buildFindingCard(f) {
+    const isOpen = state.openIds.has(f.id);
+    const loc = (f.sourceFile || f.simpleClass + ".java") + ":" + f.line;
+    const badges = [];
+    if (DATA.suites.length > 1) badges.push(el("span", { className: "badge b-suite", text: f.suite }));
+    if (f.contexts.length > 1) badges.push(el("span", { className: "badge b-stage2", text: f.contexts.length + " contexts" }));
+    badges.push(el("span", {
+      className: "badge " + (f.stage === "STAGE3" ? "b-stage3" : "b-stage2"),
+      text: f.stage === "STAGE3" ? "Stage 3 · SMT" : "Stage 2 · Octagon"
+    }));
+    if (f.verification === "VERIFIED") {
+      badges.push(el("span", { className: "badge b-verified", text: "✓ VERIFIED" }));
+    } else if (f.verification && f.verification !== "SMT_ONLY") {
+      badges.push(el("span", { className: "badge b-skipped", text: f.verification }));
+    }
+    badges.push(el("span", { className: "chev", text: "▸" }));
+
+    const head = el("button", {
+      type: "button",
+      className: "card-head",
+      onClick: () => {
+        if (state.openIds.has(f.id)) state.openIds.delete(f.id);
+        else state.openIds.add(f.id);
+        card.classList.toggle("open");
+        if (card.classList.contains("open") && drawer.childElementCount === 0) {
+          drawer.appendChild(buildDrawerContent(f, false));
+        }
+      }
+    }, [
+      el("div", { className: "card-main" }, [
+        el("div", { className: "card-title-row" }, [
+          el("span", { className: "badge b-" + f.status, text: statusLabel(f.status) }),
+          el("span", { className: "method-name", text: f.methodShort }),
+          el("span", { className: "loc-tag", text: loc + " · " + f.accessKind + " (#" + f.stmt + ")" })
+        ]),
+        el("div", { className: "card-preview", text: f.summary })
+      ]),
+      el("div", { className: "card-badges" }, badges)
+    ]);
+
+    const drawer = el("div", { className: "drawer" });
+    if (isOpen) drawer.appendChild(buildDrawerContent(f, false));
+
+    const card = el("article", { className: "card " + f.status + (isOpen ? " open" : "") }, [head, drawer]);
+    return card;
+  }
+
+  function buildDrawerContent(f, compactSource) {
+    const grid = el("div", { className: "drawer-grid" });
+
+    // 1. Source location with underlined array access at the very top.
+    if (f.sourceFile && DATA.sources[f.sourceFile]) {
+      grid.appendChild(buildSnippetBox(f, compactSource));
+    }
+
+    // 2. Context table: clicking any row expands that context's witness / bounds details.
+    const contexts = (f.contexts && f.contexts.length > 0) ? f.contexts : synthesizeContexts(f);
+    if (contexts.length > 0) {
+      grid.appendChild(buildInteractiveContextTable(f, contexts));
+    } else {
+      grid.appendChild(el("div", { className: "callout " + f.status }, [
+        el("div", null, [
+          el("strong", { text: f.methodDisplay }),
+          el("div", { text: f.summary })
+        ]),
+        f.note && f.note !== "-" ? el("span", { className: "badge b-stage2", text: "note: " + f.note }) : null
+      ]));
+    }
+    return grid;
+  }
+
+  function synthesizeContexts(f) {
+    if (f.status === "UNREACHABLE") return [];
+    const w = f.witnesses && f.witnesses.length > 0 ? f.witnesses[0] : null;
+    return [{
+      context: "ROOT",
+      contextLabel: "入口直接调用 (ROOT)",
+      status: f.status,
+      boundsText: f.boundsText,
+      note: f.note,
+      noteText: f.noteText,
+      stage: f.stage,
+      witness: w
+    }];
+  }
+
+  function kvItem(label, value, danger) {
+    return el("div", { className: "kv" + (danger ? " danger" : "") }, [
+      el("span", { text: label }),
+      el("strong", { text: value })
+    ]);
+  }
+
+  function buildSnippetBox(f, compact) {
+    const lines = DATA.sources[f.sourceFile];
+    const start = compact ? f.line : Math.max(1, f.line - 2);
+    const end = compact ? f.line : Math.min(lines.length, f.line + 2);
+    const pre = el("div", { className: "code-pre" });
+    for (let ln = start; ln <= end; ln++) {
+      const text = lines[ln - 1] || "";
+      const isTarget = ln === f.line;
+      const row = el("div", { className: "code-line" + (isTarget ? " hi-" + f.status : "") }, [
+        el("span", { className: "ln", text: String(ln) }),
+        renderHighlightedCode(text, isTarget ? f.spanStart : -1, isTarget ? f.spanEnd : -1, f.status)
+      ]);
+      pre.appendChild(row);
+    }
+    const headerItems = [
+      el("span", { text: f.sourceFile + ":" + f.line + " · " + f.accessKind + " (" + f.methodShort + ")" })
+    ];
+    if (!compact) {
+      headerItems.push(el("button", {
+        type: "button",
+        text: "在源码视图中定位 →",
+        onClick: () => jumpToSource(f.sourceFile, f.line, f.suite)
+      }));
+    }
+    return el("div", { className: "code-box" }, [
+      el("div", { className: "code-head" }, headerItems),
+      pre
+    ]);
+  }
+
+  function renderHighlightedCode(text, start, end, status) {
+    const span = el("span");
+    if (start >= 0 && end > start && end <= text.length) {
+      span.appendChild(document.createTextNode(text.slice(0, start)));
+      span.appendChild(el("span", { className: "tok-hi " + status, text: text.slice(start, end) }));
+      span.appendChild(document.createTextNode(text.slice(end)));
+    } else {
+      span.textContent = text;
+    }
+    return span;
+  }
+
+  function buildInteractiveContextTable(f, contexts) {
+    const tbody = el("tbody");
+    for (const c of contexts) {
+      const detailCell = el("td", { colspan: "5", className: "ctx-detail-cell" });
+      const detailRow = el("tr", { className: "hidden" }, detailCell);
+      let built = false;
+
+      const summaryCell = el("td", null, el("div", { className: "ctx-summary-cell" }, buildContextSummaryPills(c)));
+      const row = el("tr", {
+        className: "ctx-row " + c.status,
+        onClick: (ev) => {
+          ev.stopPropagation();
+          const willOpen = detailRow.classList.contains("hidden");
+          if (willOpen && !built) {
+            detailCell.appendChild(buildContextDetail(f, c));
+            built = true;
+          }
+          detailRow.classList.toggle("hidden", !willOpen);
+          row.classList.toggle("open", willOpen);
+        }
+      }, [
+        el("td", { className: "ctx-chev-cell" }, el("span", { className: "ctx-chev", text: "▸" })),
+        el("td", null, el("span", { className: "badge b-" + c.status, text: statusLabel(c.status) })),
+        el("td", { className: "mono", text: c.contextLabel }),
+        el("td", { className: "mono", text: c.boundsText }),
+        summaryCell
+      ]);
+      tbody.appendChild(row);
+      tbody.appendChild(detailRow);
+    }
+
+    const table = el("table", { className: "ctx-table" }, [
+      el("thead", null, el("tr", null, [
+        el("th", { className: "ctx-chev-cell", text: "" }),
+        el("th", { text: "状态" }),
+        el("th", { text: "调用上下文" }),
+        el("th", { text: "Stage 2 数值界" }),
+        el("th", { text: "说明 / 反例概览" })
+      ])),
+      tbody
+    ]);
+
+    return el("div", { className: "ctx-wrap" }, [
+      el("div", { className: "ctx-hint" }, [
+        el("span", { text: "调用上下文 (" + contexts.length + " 条) · 点击任意行展开具体越界信息与复现代码" }),
+        f.hiddenUnreachableContexts > 0
+          ? el("span", { text: "已隐藏 " + f.hiddenUnreachableContexts + " 个未到达此语句的调用上下文" })
+          : null
+      ]),
+      table
+    ]);
+  }
+
+  function buildContextSummaryPills(c) {
+    const items = [];
+    if (c.witness) {
+      items.push(el("span", { className: "mono", text: "index=" + c.witness.index + ", length=" + c.witness.length }));
+      if (c.witness.verification === "VERIFIED") {
+        items.push(el("span", { className: "badge b-verified", text: "✓ VERIFIED" }));
+      } else if (c.witness.verification && c.witness.verification !== "SMT_ONLY") {
+        items.push(el("span", { className: "badge b-skipped", text: c.witness.verification }));
+      }
+    } else if (c.status === "SAFE") {
+      items.push(el("span", {
+        className: "badge " + (c.stage === "STAGE3" ? "b-stage3" : "b-stage2"),
+        text: c.stage === "STAGE3" ? "Stage 3 · SMT (UNSAT)" : "Stage 2 · Octagon"
+      }));
+    } else if (c.status === "UNKNOWN") {
+      items.push(el("span", { className: "badge b-skipped", text: c.note && c.note !== "-" ? c.note : "abstract-only" }));
+    } else {
+      items.push(el("span", { className: "loc-tag", text: "该上下文不可达" }));
+    }
+    return items;
+  }
+
+  function buildContextDetail(f, c) {
+    if (c.witness) {
+      return buildWitnessSection(c.witness);
+    }
+    const wrap = el("div", { className: "drawer-grid" });
+    if (c.status === "UNKNOWN") {
+      wrap.appendChild(el("div", { className: "callout UNKNOWN" }, [
+        el("div", null, [
+          el("strong", { text: "警告 · 未能证明安全" }),
+          el("div", { text: c.noteText })
+        ]),
+        c.note && c.note !== "-" ? el("span", { className: "badge b-stage2", text: c.note }) : null
+      ]));
+      wrap.appendChild(el("div", { className: "kv-row" }, [
+        kvItem("Stage 2 数值界", c.boundsText, false),
+        kvItem("调用上下文", c.contextLabel, false)
+      ]));
+    } else if (c.status === "SAFE") {
+      const desc = c.stage === "STAGE3"
+        ? "Stage 3 完备 BV32 符号执行已穷举该上下文全部路径，未发现越界（UNSAT）。"
+        : "Stage 2 扩展整数 Octagon 抽象解释直接证明该上下文满足安全界：" + c.boundsText + "。";
+      wrap.appendChild(el("div", { className: "callout SAFE" }, [
+        el("div", null, [
+          el("strong", { text: c.stage === "STAGE3" ? "Stage 3 · SMT 完备证明安全" : "Stage 2 · Octagon 证明安全" }),
+          el("div", { text: desc })
+        ]),
+        el("span", { className: "badge " + (c.stage === "STAGE3" ? "b-stage3" : "b-stage2"), text: c.boundsText })
+      ]));
+    } else {
+      wrap.appendChild(el("div", { className: "callout UNREACHABLE" }, [
+        el("div", { text: "在当前入口与调用模型下，该上下文无法到达本条数组访问语句。" })
+      ]));
+    }
+    return wrap;
+  }
+
+  function buildWitnessSection(w) {
+    const wrap = el("div", { className: "drawer-grid" });
+    wrap.appendChild(el("div", { className: "kv-row" }, [
+      kvItem("越界下标 index", String(w.index), true),
+      kvItem("数组长度 length", String(w.length), false),
+      kvItem("越界类型", w.violationKind, true),
+      kvItem("入口方法", w.entryDisplay, false),
+      kvItem("重放验证", w.verification, false)
+    ]));
+
+    const copyBtn = el("button", { type: "button", text: "复制 Java 复现代码" });
+    copyBtn.addEventListener("click", (ev) => { ev.stopPropagation(); copyText(w.javaRepro, copyBtn); });
+    wrap.appendChild(el("div", { className: "code-box" }, [
+      el("div", { className: "code-head" }, [el("span", { text: "Java 复现代码" }), copyBtn]),
+      el("pre", { className: "repro-pre", text: w.javaRepro })
+    ]));
+
+    if (w.stack && w.stack.length > 1) {
+      const chain = el("div", { className: "stack-chain" });
+      w.stack.forEach((fr, idx) => {
+        if (idx > 0) chain.appendChild(el("span", { className: "stage-arrow", text: "→" }));
+        chain.appendChild(el("span", {
+          className: "stack-frame" + (idx === w.stack.length - 1 ? " leaf" : ""),
+          text: fr
+        }));
+      });
+      wrap.appendChild(chain);
+    }
+
+    wrap.appendChild(el("details", { className: "raw-json", onClick: (ev) => ev.stopPropagation() }, [
+      el("summary", { text: "查看原始 SMT 反例 JSON" }),
+      el("pre", { text: w.rawInputs })
+    ]));
+    return wrap;
+  }
+
+  /* Source Files View */
+  function switchView(view) {
+    state.view = view;
+    document.getElementById("tab-findings").classList.toggle("active", view === "findings");
+    document.getElementById("tab-sources").classList.toggle("active", view === "sources");
+    document.getElementById("view-findings").classList.toggle("hidden", view !== "findings");
+    document.getElementById("view-sources").classList.toggle("hidden", view !== "sources");
+    if (view === "sources") renderSourcesView();
+  }
+
+  function jumpToSource(file, line, suite) {
+    if (suite && state.sourceSuite !== "ALL" && state.sourceSuite !== suite) {
+      state.sourceSuite = "ALL";
+    }
+    state.activeFile = file;
+    state.openSourceLines.add(file + ":" + line);
+    switchView("sources");
+    requestAnimationFrame(() => {
+      const target = document.getElementById("src-line-" + line);
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }
+
+  function renderSourcesView() {
+    const files = Object.keys(DATA.sources).sort();
+    const listBox = document.getElementById("file-list");
+    const pane = document.getElementById("source-pane");
+    listBox.textContent = "";
+    pane.textContent = "";
+    if (files.length === 0) {
+      pane.appendChild(el("div", { className: "empty", text: "未提供源码目录（可通过 --sources 指定 .java 路径）。" }));
+      return;
+    }
+    if (!state.activeFile || !DATA.sources[state.activeFile]) {
+      // Pick first file that has UNSAFE or UNKNOWN, else first file.
+      const withProb = files.find(fn => DATA.findings.some(f => f.sourceFile === fn && (f.status === "UNSAFE" || f.status === "UNKNOWN")));
+      state.activeFile = withProb || files[0];
+    }
+
+    for (const fn of files) {
+      const fs = DATA.findings.filter(f => f.sourceFile === fn
+        && (state.sourceSuite === "ALL" || f.suite === state.sourceSuite));
+      const u = fs.filter(f => f.status === "UNSAFE").length;
+      const w = fs.filter(f => f.status === "UNKNOWN").length;
+      const ok = fs.filter(f => f.status === "SAFE").length;
+      listBox.appendChild(el("button", {
+        type: "button",
+        className: "file-item" + (fn === state.activeFile ? " active" : ""),
+        onClick: () => { state.activeFile = fn; renderSourcesView(); }
+      }, [
+        el("span", { className: "fname", text: fn }),
+        el("span", { className: "fstats" }, [
+          u > 0 ? el("span", { style: "color:var(--unsafe);font-weight:700", text: "✖ " + u }) : null,
+          w > 0 ? el("span", { style: "color:var(--unknown);font-weight:700", text: "▲ " + w }) : null,
+          ok > 0 ? el("span", { style: "color:var(--safe)", text: "✓ " + ok }) : null
+        ])
+      ]));
+    }
+
+    const lines = DATA.sources[state.activeFile];
+    const fileFindings = DATA.findings.filter(f => f.sourceFile === state.activeFile
+      && (state.sourceSuite === "ALL" || f.suite === state.sourceSuite));
+    const byLine = new Map();
+    for (const f of fileFindings) {
+      if (!byLine.has(f.line)) byLine.set(f.line, []);
+      byLine.get(f.line).push(f);
+    }
+    // Order multiple findings on the same line by suite, then IR statement order.
+    for (const items of byLine.values()) {
+      items.sort((a, b) => a.suite.localeCompare(b.suite) || a.stmt - b.stmt);
+    }
+
+    const controls = el("div", { className: "src-controls" }, [
+      el("span", { className: "meta", text: fileFindings.length + " 个数组访问点 · 点击高亮行展开诊断" })
+    ]);
+    if (DATA.suites.length > 1) {
+      const sel = el("select", {
+        className: "select",
+        onChange: (ev) => { state.sourceSuite = ev.target.value; renderSourcesView(); }
+      });
+      sel.appendChild(el("option", { value: "ALL", text: "全部样例组", selected: state.sourceSuite === "ALL" }));
+      for (const s of DATA.suites) {
+        sel.appendChild(el("option", { value: s, text: s, selected: state.sourceSuite === s }));
+      }
+      controls.appendChild(sel);
+    }
+    pane.appendChild(el("div", { className: "source-pane-head" }, [
+      el("h2", { text: state.activeFile }),
+      controls
+    ]));
+
+    const tbody = el("tbody");
+    for (let ln = 1; ln <= lines.length; ln++) {
+      const items = byLine.get(ln);
+      const sev = items ? worstStatus(items) : null;
+      const lineKey = state.activeFile + ":" + ln;
+      const multiSuiteOnLine = items && new Set(items.map(f => f.suite)).size > 1;
+      const pills = items ? el("span", { className: "inline-pills" }, items.map(f =>
+        el("span", {
+          className: "badge b-" + f.status,
+          text: statusLabel(f.status) + " " + f.accessKind + (multiSuiteOnLine ? " · " + f.suite : "")
+        })
+      )) : null;
+
+      const row = el("tr", {
+        id: "src-line-" + ln,
+        className: "src-row" + (items ? " annotated sev-" + sev : ""),
+        onClick: items ? () => {
+          if (state.openSourceLines.has(lineKey)) state.openSourceLines.delete(lineKey);
+          else state.openSourceLines.add(lineKey);
+          renderSourcesView();
+        } : null
+      }, [
+        el("td", { className: "src-ln", text: String(ln) }),
+        el("td", { className: "src-code" }, [lines[ln - 1], pills])
+      ]);
+      tbody.appendChild(row);
+
+      if (items && state.openSourceLines.has(lineKey)) {
+        const parts = el("div", { className: "part-list" });
+        items.forEach((f, idx) => {
+          const headTitle = el("div", { className: "part-title" }, [
+            items.length > 1 ? el("span", { className: "badge b-stage2", text: "访问 #" + (idx + 1) }) : null,
+            el("span", { className: "badge b-" + f.status, text: statusLabel(f.status) }),
+            DATA.suites.length > 1 ? el("span", { className: "badge b-suite", text: f.suite }) : null,
+            el("span", { className: "method-name", text: f.methodShort }),
+            el("span", { className: "loc-tag", text: f.accessKind + " (stmt #" + f.stmt + ")" })
+          ]);
+          const partCard = el("div", { className: "part-card " + f.status }, [
+            el("div", { className: "part-head" }, [
+              headTitle,
+              el("span", { className: "badge " + (f.stage === "STAGE3" ? "b-stage3" : "b-stage2"),
+                text: f.stage === "STAGE3" ? "Stage 3 · SMT" : "Stage 2 · Octagon" })
+            ]),
+            buildDrawerContent(f, true)
+          ]);
+          parts.appendChild(partCard);
+        });
+        tbody.appendChild(el("tr", null, el("td", { colspan: "2", className: "inline-drawer-cell" }, parts)));
+      }
+    }
+    pane.appendChild(el("table", { className: "src-table" }, tbody));
+  }
+
+  function worstStatus(items) {
+    if (items.some(f => f.status === "UNSAFE")) return "UNSAFE";
+    if (items.some(f => f.status === "UNKNOWN")) return "UNKNOWN";
+    if (items.some(f => f.status === "SAFE")) return "SAFE";
+    return "UNREACHABLE";
+  }
+
+  function renderAll() {
+    renderKpis();
+    renderStatusPills();
+    renderFindings();
+  }
+
+  initTheme();
+  renderHeader();
+  renderPipeline();
+  initFilters();
+  renderAll();
+})();
+</script>
+</body>
+</html>

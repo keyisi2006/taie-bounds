@@ -94,3 +94,15 @@ smt_report smt-pointers "$pointers" 'smt:true;smt-verify:true'
 smt_report smt-pointers-open "$pointers" 'entry:A.push;smt:true'
 java -ea -cp "build/examples:build/checks:$jar" SmtRegression build/reports
 java -cp "$jar" bounds.WitnessReplay build/examples build/reports/smt-design.witnesses.tsv
+java -cp "$jar" bounds.ReportRenderer \
+    --title "Regression Showcase" \
+    --suite "Numeric=build/reports/smt-design.tsv" \
+    --suite "SmtCases=build/reports/smt-cases.tsv" \
+    --suite "InterCases=build/reports/smt-inter.tsv" \
+    --suite "FieldCases=build/reports/smt-fields.tsv" \
+    --suite "PointerCases=build/reports/smt-pointers.tsv" \
+    --sources examples --html build/reports/report.html --terminal --color never > build/reports/report.txt
+grep -q 'Integer.MAX_VALUE' build/reports/report.html
+grep -q 'SKIPPED:large-array' build/reports/report.html
+grep -q 'ERRORS .* UNSAFE (65)' build/reports/report.txt
+grep -q 'WARNINGS .* UNKNOWN (5)' build/reports/report.txt

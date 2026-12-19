@@ -16,13 +16,15 @@ CLOSED_WORLD ?= false
 ENTRY ?= auto
 MAX_CONTEXTS ?= 4096
 CLASSES ?= build/examples
+SOURCES ?= examples
+COLOR ?= auto
 INPUT ?= BoundsDesign
 POINTER_INPUT := PointerCases,A,Holder,IntQueue,SlotPicker,EndPicker
 FIELD_INPUT := FieldCases,IntQueue,InitChecks,OnCall,OnRead,OnNew
 INTER_INPUT := InterCases,Picker,First,Last,Base,PastEnd,PossiblyNative,NativeVersion
 REPORT ?= build/bounds.tsv
 
-.PHONY: build examples demo inter-demo field-demo pointer-demo smt-demo verify analyze benchmark test regression
+.PHONY: build examples demo inter-demo field-demo pointer-demo smt-demo report view verify analyze benchmark test regression
 build:
 	bash scripts/build.sh $(GRADLE_FLAGS)
 
@@ -32,28 +34,47 @@ examples:
 
 demo: build examples
 	$(MAKE) analyze
-	cat "$(REPORT)"
+	$(MAKE) view REPORT="$(REPORT)"
 
 inter-demo: REPORT := build/inter.tsv
 inter-demo: build examples
 	$(MAKE) analyze INPUT="$(INTER_INPUT)" REPORT="$(REPORT)"
-	cat "$(REPORT)"
+	$(MAKE) view REPORT="$(REPORT)"
 
 field-demo: REPORT := build/fields.tsv
 field-demo: build examples
 	$(MAKE) analyze INPUT="$(FIELD_INPUT)" REPORT="$(REPORT)"
-	cat "$(REPORT:.tsv=).contexts.tsv"
+	$(MAKE) view REPORT="$(REPORT)"
 
 pointer-demo: REPORT := build/pointer.tsv
 pointer-demo: build examples
 	$(MAKE) analyze INPUT="$(POINTER_INPUT)" ENTRY=PointerCases.viaField REPORT="$(REPORT)"
-	cat "$(REPORT:.tsv=).contexts.tsv"
+	$(MAKE) view REPORT="$(REPORT)"
 
 smt-demo: REPORT := build/smt.tsv
 smt-demo: build examples
 	$(MAKE) analyze INPUT=BoundsDesign SMT=true SMT_VERIFY=true REPORT="$(REPORT)"
-	cat "$(REPORT)"
-	cat "$(REPORT:.tsv=).witnesses.tsv"
+	$(MAKE) view REPORT="$(REPORT)"
+
+report: build examples
+	mkdir -p build/report-suites
+	$(MAKE) analyze INPUT=BoundsDesign,EdgeCases SMT=true SMT_VERIFY=true REPORT=build/report-suites/numeric.tsv
+	$(MAKE) analyze INPUT=SmtCases SMT=true SMT_VERIFY=true REPORT=build/report-suites/smt.tsv
+	$(MAKE) analyze INPUT="$(INTER_INPUT)" SMT=true SMT_VERIFY=true REPORT=build/report-suites/inter.tsv
+	$(MAKE) analyze INPUT="$(FIELD_INPUT)" SMT=true SMT_VERIFY=true REPORT=build/report-suites/fields.tsv
+	$(MAKE) analyze INPUT="$(POINTER_INPUT)" SMT=true SMT_VERIFY=true REPORT=build/report-suites/pointers.tsv
+	java -cp "$(JAR)" bounds.ReportRenderer \
+		--title "All 5 Suites (Three-Stage + JVM Replay)" \
+		--suite "Numeric=build/report-suites/numeric.tsv" \
+		--suite "SmtCases=build/report-suites/smt.tsv" \
+		--suite "InterCases=build/report-suites/inter.tsv" \
+		--suite "FieldCases=build/report-suites/fields.tsv" \
+		--suite "PointerCases=build/report-suites/pointers.tsv" \
+		--sources "$(SOURCES)" --html build/report.html --terminal --color "$(COLOR)"
+
+view:
+	java -cp "$(JAR)" bounds.ReportRenderer "$(REPORT)" --sources "$(SOURCES)" \
+		--html "$(REPORT:.tsv=).html" --terminal --color "$(COLOR)"
 
 verify:
 	java -cp "$(JAR)" bounds.WitnessReplay "$(CLASSES)" "$(REPORT:.tsv=).witnesses.tsv"

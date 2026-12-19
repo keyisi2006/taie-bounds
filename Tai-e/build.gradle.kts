@@ -9,7 +9,10 @@ group = projectGroupId
 description = projectArtifactId
 version = projectVersion
 
-sourceSets.main { java.srcDir("../src/main/java") }
+sourceSets.main {
+    java.srcDir("../src/main/java")
+    resources.srcDir("../src/main/resources")
+}
 
 val z3Version = "4.15.4"
 val smtNative = configurations.create("smtNative")

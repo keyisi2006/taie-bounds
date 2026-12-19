@@ -46,11 +46,13 @@ docker run --rm -it -v "$PWD:/workspace/handout" -v sa-labs-gradle:/opt/gradle-c
 在项目根目录运行以下任一命令。
 
 ```sh
-make demo          # 构建、编译样例、分析 BoundsDesign、打印报告
-make smt-demo      # 构建并运行 BoundsDesign（开启 SMT 与隔离 JVM 重放验证），打印汇总与反例表
-make inter-demo    # 构建并分析跨方法样例，输出 build/inter.tsv
-make field-demo    # 构建并打印队列、别名和类初始化的逐上下文报告
-make pointer-demo  # 只分析已初始化的 A.push 调用示例，输出 build/pointer.contexts.tsv
+make demo          # 构建、编译样例、分析 BoundsDesign，打印彩色终端诊断并生成 build/bounds.html
+make smt-demo      # 构建并分析 BoundsDesign（开启 SMT 与隔离 JVM 重放），输出诊断摘要与 build/smt.html
+make report        # 运行全部 5 组样例（开启 SMT 与 JVM 重放），生成汇总交互式网页报告 build/report.html
+make inter-demo    # 构建并分析跨方法样例，输出终端诊断与 build/inter.html
+make field-demo    # 构建并分析队列、别名和类初始化样例，输出终端诊断与 build/fields.html
+make pointer-demo  # 只分析已初始化的 A.push 调用示例，输出终端诊断与 build/pointer.html
+make view          # 将已有 TSV 报告渲染为终端诊断与单文件 HTML（不重跑分析）
 make verify        # 在独立子 JVM 中重放校验已有报告对应的 .witnesses.tsv
 make test          # 数值域、过程间、堆、入口、维度压力测试与 Stage 3 符号执行/重放回归测试
 make benchmark     # 在预热后的 JVM 中重复测量两阶段与三阶段求解性能
@@ -178,9 +180,25 @@ make analyze INPUT=PointerCases,A,IntQueue ENTRY=PointerCases.overflow SMT_VERIF
 | `PointerCases.overflow` | 第一次入队 | 0 | −1 | `SAFE` / `SAFE` |
 | `PointerCases.overflow` | 第二次入队 | 1 | 0 | `UNKNOWN` / `UNSAFE`（`smt-sat`，重放 `VERIFIED`） |
 
-### 读报告
+### 读报告与可视化
 
-每次分析输出三份 TSV（以 `build/bounds.tsv` 为例）：汇总报告 `build/bounds.tsv`、逐上下文明细 `build/bounds.contexts.tsv` 以及反例表 `build/bounds.witnesses.tsv`（每次运行都会覆盖写入，避免残留旧反例）。回归测试报告位于 `build/reports/`。
+每次分析输出三份面向机器的 TSV（以 `build/bounds.tsv` 为例）：汇总报告 `build/bounds.tsv`、逐上下文明细 `build/bounds.contexts.tsv` 以及反例表 `build/bounds.witnesses.tsv`（每次运行都会覆盖写入，避免残留旧反例）。回归测试报告位于 `build/reports/`。
+
+为便于人工阅读与演示，[ReportRenderer](src/main/java/bounds/ReportRenderer.java) 基于这三份 TSV 与源码目录生成两种人类友好视图（零外部依赖，不影响 TSV 机器格式）：
+
+- **终端诊断摘要**（[TerminalReport](src/main/java/bounds/TerminalReport.java)）：`make demo` / `make smt-demo` / `make view` 自动输出类 `rustc` 风格的彩色诊断，重点突出 **红色 `UNSAFE` 错误** 与 **黄色 `UNKNOWN` 警告**，定位源码行并用 `^^^^` / `~~~~` 标出数组访问表达式，同时将反例 JSON 翻译为可直接阅读的 Java 复现代码（如 `Integer.MAX_VALUE`、对象构造与别名变量）；`SAFE` 与 `UNREACHABLE` 默认折叠为紧凑汇总（可加 `--all` 展开）。
+- **单文件交互式 HTML 报告**（[HtmlReport](src/main/java/bounds/HtmlReport.java)）：`make view` 生成与报告同名的 `.html`，`make report` 合并全部 5 组样例生成 `build/report.html`。纯内联 HTML/CSS/JS，双击即可离线打开，包含：
+  - 顶部可点击的 `UNSAFE` / `UNKNOWN` / `SAFE` / `UNREACHABLE` 概览卡片与三阶段分流条；
+  - 按状态、阶段（Stage 2 / Stage 3）、JVM 验证、样例组、类与关键字的实时筛选；
+  - 问题优先（`UNSAFE → UNKNOWN → SAFE → UNREACHABLE`）的展开式详情抽屉：含高亮源码片段、一键复制 Java 复现代码、调用栈轨迹以及多上下文对照表；
+  - 完整**源码视图**标签页（点击高亮行在源码中原地展开诊断抽屉）与深浅色主题切换。
+
+也可手动渲染任意 TSV 报告（`--sources` 指定对应 `.java` 源码目录）：
+
+```sh
+java -cp Tai-e/build/tai-e-all-0.5.5-SNAPSHOT.jar bounds.ReportRenderer \
+  build/edges.tsv --sources examples --html build/edges.html --terminal
+```
 
 主报告每行对应一条 Tai-e `LoadArray` 或 `StoreArray` 语句。相同源码行可能有多条读写，使用 `method`、`line` 和 `stmt` 定位。数组与下标列使用 IR 变量名，`%v` 常为临时变量。
 
