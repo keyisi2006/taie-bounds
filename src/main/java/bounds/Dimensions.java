@@ -53,8 +53,12 @@ final class Dimensions {
         ir.getExceptionEntries().forEach(e -> handlers.add(e.handler()));
         boolean backwardJump = false;
         for (Stmt s : ir) {
-            if (s instanceof JumpStmt jump)
-                for (Stmt t : jump.getTargets()) if (t.getIndex() <= s.getIndex()) backwardJump = true;
+            // SwitchStmt.getTargets() omits its default edge. Use the same
+            // normal CFG as findLoops, including a default-only back edge.
+            if (!backwardJump && s instanceof JumpStmt) {
+                for (Stmt t : cfg.getSuccsOf(s))
+                    if (t != cfg.getExit() && t.getIndex() <= s.getIndex()) backwardJump = true;
+            }
             if (s instanceof Binary b && b.getRValue() instanceof ArithmeticExp a
                     && a.getOperator() == ArithmeticExp.Op.MUL) {
                 addProduct(extra, a.getOperand1(), a.getOperand2());

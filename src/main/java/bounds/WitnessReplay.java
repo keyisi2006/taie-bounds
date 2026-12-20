@@ -101,15 +101,18 @@ public final class WitnessReplay {
         Worker(String targetCp) { this.targetCp = targetCp; }
 
         Outcome run(Spec spec, long timeoutMs) {
+            if (spec.line <= 0) return new Outcome(Outcome.Kind.SKIPPED, "SKIPPED:no-line-info");
+            Future<String> future = null;
             try {
                 ensureStarted();
                 in.write(String.join("\t", sanitize(spec.targetMethod), Integer.toString(spec.line),
                         sanitize(spec.entry), sanitize(spec.inputs), sanitize(spec.stack)));
                 in.newLine();
                 in.flush();
-                Future<String> future = readerPool.submit(() -> {
+                final BufferedReader reader = out;
+                future = readerPool.submit(() -> {
                     String line;
-                    while ((line = out.readLine()) != null) {
+                    while ((line = reader.readLine()) != null) {
                         if (line.startsWith(PREFIX)) return line.substring(PREFIX.length());
                     }
                     return null;
@@ -121,6 +124,7 @@ public final class WitnessReplay {
                 }
                 return parseOutcome(response);
             } catch (TimeoutException e) {
+                if (future != null) future.cancel(true);
                 reset();
                 return new Outcome(Outcome.Kind.MISMATCH, "MISMATCH:timeout");
             } catch (Exception e) {
@@ -145,14 +149,16 @@ public final class WitnessReplay {
         }
 
         private void reset() {
-            if (in != null) try { in.close(); } catch (IOException ignored) {}
-            if (out != null) try { out.close(); } catch (IOException ignored) {}
+            // Closing a BufferedReader may wait on the lock held by readLine.
+            // Terminate its process first to unblock the outstanding read.
             if (process != null) {
                 process.destroyForcibly();
                 try { process.waitFor(1, TimeUnit.SECONDS); } catch (InterruptedException ignored) {
                     Thread.currentThread().interrupt();
                 }
             }
+            if (in != null) try { in.close(); } catch (IOException ignored) {}
+            if (out != null) try { out.close(); } catch (IOException ignored) {}
             in = null;
             out = null;
             process = null;
@@ -345,7 +351,8 @@ public final class WitnessReplay {
 
     private static boolean matches(StackTraceElement actual, String cls, String method, int line) {
         if (!actual.getClassName().equals(cls) || !actual.getMethodName().equals(method)) return false;
-        return line <= 0 || actual.getLineNumber() <= 0 || actual.getLineNumber() == line;
+        if (line <= 0 || actual.getLineNumber() <= 0) throw new Skip("no-line-info");
+        return actual.getLineNumber() == line;
     }
 
     private static Object buildValue(ClassLoader loader, JsonNode node, Class<?> expected,

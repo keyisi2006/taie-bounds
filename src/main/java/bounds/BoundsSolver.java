@@ -75,6 +75,9 @@ final class BoundsSolver {
             } else if (fact != null && ++increases > delay) {
                 raw = (raw == null ? fact : raw).widen(next);
                 next = raw.copy().close();
+                // Reduction may restore every dropped bound. Keep raw, but
+                // avoid scheduling work for an unchanged closed state.
+                if (fact.same(next)) return false;
             }
             fact = next;
             return true;

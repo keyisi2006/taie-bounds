@@ -55,8 +55,8 @@ final class Octagon {
 
     /** Move a closed fact between layouts in the same context. The retained
      * principal submatrix already includes paths through departing coordinates.
-     * New coordinates start independently at their type bounds. This also
-     * handles a coordinate that was absent due to the previous point's cap. */
+     * Restore a missing scale from its base when available. If the base
+     * was also absent at the previous point, range falls back to type bounds. */
     Octagon relayout(Layout target) {
         if (space == target) return this;
         if (space.plan != target.plan) throw new IllegalArgumentException("Different method contexts");
@@ -69,7 +69,7 @@ final class Octagon {
             rows[i] = old;
             rows[i ^ 1] = old < 0 ? -1 : old ^ 1;
             if (old < 0) {
-                Range fresh = type(x.var()).times(x.factor());
+                Range fresh = range(x.var()).times(x.factor());
                 upper[i] = fresh.high;
                 upper[i ^ 1] = -fresh.low;
             } else {
@@ -411,7 +411,7 @@ final class Octagon {
         return result == null ? this : result;
     }
 
-      Octagon widen(Octagon next) {
+    Octagon widen(Octagon next) {
         checkLayout(next);
         Octagon raw = copy();
         raw.opaqueWrites |= next.opaqueWrites;

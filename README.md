@@ -341,7 +341,7 @@ if (x >= 0 && x <= a.length / 2) {
 | 触发循环/递归深度/步数上限、超时、未建模调用或外部对象输入 | `UNKNOWN` | 任一路径被截断即禁止提升为 `SAFE`，避免假安全 |
 | 完备枚举后没有任何路径到达目标的越界检查（如先触发 NPE） | `UNKNOWN` | `note` 记为 `smt-no-path`，保守处理 |
 
-- [WitnessReplay](src/main/java/bounds/WitnessReplay.java) 负责隔离的 JVM 反例重放校验：启动独立的 `-Xmx512m` 子 JVM 进程，每个反例都在基于 `ClassLoader.getPlatformClassLoader()` 的全新 `URLClassLoader` 中加载目标类（确保 `InitChecks` 等静态字段与 `<clinit>` 每次均从干净状态触发），反序列化 JSON 中的接收者、数组、构造器与别名图并反射调用入口，校验抛出的 `ArrayIndexOutOfBoundsException` 其异常栈顶与完整调用链是否精确匹配目标方法与源码行。支持 `--verify`（`smt-verify:true`）自动运行，也支持 `./jbounds verify` 独立校验。
+- [WitnessReplay](src/main/java/bounds/WitnessReplay.java) 负责隔离的 JVM 反例重放校验：启动独立的 `-Xmx512m` 子 JVM 进程，每个反例都在基于 `ClassLoader.getPlatformClassLoader()` 的全新 `URLClassLoader` 中加载目标类（确保 `InitChecks` 等静态字段与 `<clinit>` 每次均从干净状态触发），反序列化 JSON 中的接收者、数组、构造器与别名图并反射调用入口，检查抛出的 `ArrayIndexOutOfBoundsException`，按类名、方法名和字节码行号核对异常栈顶与反例记录的调用链。支持 `--verify`（`smt-verify:true`）自动运行，也支持 `./jbounds verify` 独立校验。
 
 ## 回归实验
 
@@ -462,7 +462,7 @@ if (x >= 0 && x <= a.length / 2) {
 - **构造器入口**　形参之间可以别名，形参不能指向尚未初始化的 `this`。以非 `final` 类的构造器为入口时，实际接收者可能是覆盖了方法的子类，Stage 3 不用单一声明类型证明安全。此限制不影响在调用者中分析具体的 `new C(...)`。
 - **分配异常**　对对象和数组分配、数组 `clone()`，若当前调用栈可能捕获 `OutOfMemoryError`，Stage 3 保留正常分配路径来寻找反例，禁止仅据该路径证明安全（`smt-oom-handler`）。不预测实际可用堆大小、JVM 数组长度上限或其他资源耗尽行为。
 - **类初始化顺序**　[ClassInitialization](src/main/java/bounds/ClassInitialization.java) 将外部入口的静态字段视为未知，不推断全程序类初始化顺序。Stage 3 按新鲜 JVM 的首次主动使用顺序执行 `<clinit>` 以构造可重放反例，同时标记 `class-initializer` 防止误作通用安全证明。若类的直接或间接父接口可能有未建模的初始化副作用，Stage 3 停止该路径。前两阶段为 `E.values()` 保留分配失败和枚举初始化期间底层数组仍为空的异常边。
-- **反例重放**：`smt-verify` 默认关闭以避免自动执行未知字节码；开启后在 512 MiB 隔离子 JVM 中运行，对超过 16,000,000 元素的数组反例（如 `EdgeCases.wrap`）跳过分配并标注 `SKIPPED:large-array`。
+- **反例重放**　`--verify` 默认关闭。子 JVM 会运行待测代码，请只对可信输入启用。超过 16,000,000 个元素的数组跳过分配（`SKIPPED:large-array`）。目标或待匹配栈帧缺少行号时标为 `SKIPPED:no-line-info`，建议使用 `javac -g`。跳过的反例仍保留 SMT 结论。`VERIFIED` 只能定位到调用链上的类、方法名和行号，无法区分同一行的多次访问或同名重载。
 - **检查范围**　仅检查普通数组读写（`LoadArray`/`StoreArray`）的下标合法性，不排除空指针异常，也不检查负长度分配或 `System.arraycopy` 等库方法内部越界。
 
 ## 框架与参考

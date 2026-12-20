@@ -31,10 +31,17 @@ public final class BoundsCli {
             WitnessReplay.main(Arrays.copyOfRange(args, 1, args.length));
             return;
         }
-        runAnalyze(args);
+        int status;
+        try {
+            status = runAnalyze(args);
+        } catch (IllegalArgumentException e) {
+            System.err.println("jbounds: " + e.getMessage());
+            status = 2;
+        }
+        if (status != 0) System.exit(status);
     }
 
-    private static void runAnalyze(String[] args) throws Exception {
+    private static int runAnalyze(String[] args) throws Exception {
         List<Path> inputs = new ArrayList<>();
         List<Path> sourceDirs = new ArrayList<>();
         List<String> extraCp = new ArrayList<>();
@@ -65,13 +72,13 @@ public final class BoundsCli {
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
             switch (arg) {
-                case "-h", "--help" -> { printHelp(); return; }
+                case "-h", "--help" -> { printHelp(); return 0; }
                 case "-m", "--main" -> mainClass = requireArg(args, ++i, arg);
                 case "-e", "--entry" -> {
                     String value = requireArg(args, ++i, arg).strip();
                     if (value.isEmpty() || value.contains(";") || value.lines().count() > 1) {
                         System.err.println("jbounds: expected a non-empty --entry value");
-                        System.exit(2);
+                        return 2;
                     }
                     entries.add(value);
                 }
@@ -101,7 +108,7 @@ public final class BoundsCli {
                 default -> {
                     if (arg.startsWith("-")) {
                         System.err.println("jbounds: unknown option '" + arg + "' (try --help)");
-                        System.exit(2);
+                        return 2;
                     }
                     inputs.add(Path.of(arg));
                 }
@@ -109,7 +116,7 @@ public final class BoundsCli {
         }
         if (inputs.isEmpty()) {
             System.err.println("jbounds: no input files or directories given (try --help)");
-            System.exit(2);
+            return 2;
         }
 
         List<Path> javaFiles = new ArrayList<>();
@@ -119,7 +126,7 @@ public final class BoundsCli {
         for (Path input : inputs) {
             if (!Files.exists(input)) {
                 System.err.println("jbounds: path not found: " + input);
-                System.exit(2);
+                return 2;
             }
             if (Files.isDirectory(input)) {
                 List<Path> found = findJavaFiles(input);
@@ -140,7 +147,7 @@ public final class BoundsCli {
                 } else {
                     System.err.println("jbounds: unsupported input file: " + input
                             + " (expected .java, .jar, or directory)");
-                    System.exit(2);
+                    return 2;
                 }
             }
         }
@@ -151,12 +158,13 @@ public final class BoundsCli {
             if (!javaFiles.isEmpty()) {
                 Path compiledDir = tempRoot.resolve("classes");
                 Files.createDirectories(compiledDir);
-                compileJava(javaFiles, compiledDir, extraCp, verbose);
+                int rc = compileJava(javaFiles, compiledDir, extraCp, verbose);
+                if (rc != 0) return rc;
                 classDirs.add(0, compiledDir.toString());
             }
             if (classDirs.isEmpty()) {
                 System.err.println("jbounds: nothing to analyze");
-                System.exit(2);
+                return 2;
             }
 
             Path effectiveTsv = tsvOut != null ? tsvOut.toAbsolutePath() : tempRoot.resolve("bounds.tsv");
@@ -207,7 +215,7 @@ public final class BoundsCli {
             taieArgs.add("--output");
             taieArgs.add(effectiveTsv.toString());
 
-            runTaie(taieArgs.toArray(String[]::new), verbose);
+            if (!runTaie(taieArgs.toArray(String[]::new), verbose)) return 1;
 
             String reportTitle = title != null ? title : inferTitle(inputs, mainClass, inputClasses);
             ReportModel model = ReportModel.load(reportTitle, Map.of(reportTitle, effectiveTsv),
@@ -221,19 +229,17 @@ public final class BoundsCli {
             } else if (htmlOut != null) {
                 System.out.println("HTML report: " + htmlOut);
             }
-            if (failOnUnsafe && model.stats.unsafe() > 0) {
-                System.exit(1);
-            }
+            return failOnUnsafe && model.stats.unsafe() > 0 ? 1 : 0;
         } finally {
             deleteRecursively(tempRoot);
         }
     }
 
-    private static void compileJava(List<Path> files, Path outDir, List<String> extraCp, boolean verbose) {
+    private static int compileJava(List<Path> files, Path outDir, List<String> extraCp, boolean verbose) {
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         if (compiler == null) {
             System.err.println("jbounds: javac unavailable (JDK 17 required to compile .java inputs)");
-            System.exit(2);
+            return 2;
         }
         List<String> opts = new ArrayList<>();
         opts.add("--release");
@@ -256,27 +262,29 @@ public final class BoundsCli {
         if (rc != 0) {
             System.err.println("jbounds: javac failed:");
             if (!errText.isEmpty()) System.err.print(errText);
-            System.exit(1);
+            return 1;
         }
         if (verbose && !errText.isEmpty()) System.err.print(errText);
+        return 0;
     }
 
-    private static void runTaie(String[] taieArgs, boolean verbose) {
+    private static boolean runTaie(String[] taieArgs, boolean verbose) {
         if (verbose) {
             Main.main(taieArgs);
-            return;
+            return true;
         }
         PrintStream realOut = System.out;
         var captured = new ByteArrayOutputStream();
         try (var silent = new PrintStream(captured, true, StandardCharsets.UTF_8)) {
             System.setOut(silent);
             Main.main(taieArgs);
+            return true;
         } catch (Throwable t) {
             System.setOut(realOut);
             String log = captured.toString(StandardCharsets.UTF_8);
             if (!log.isBlank()) System.err.print(log);
             System.err.println("jbounds: analysis failed: " + t.getMessage());
-            System.exit(1);
+            return false;
         } finally {
             System.setOut(realOut);
         }
@@ -314,10 +322,7 @@ public final class BoundsCli {
     }
 
     private static String requireArg(String[] args, int idx, String flag) {
-        if (idx >= args.length) {
-            System.err.println("jbounds: missing value for " + flag);
-            System.exit(2);
-        }
+        if (idx >= args.length) throw new IllegalArgumentException("missing value for " + flag);
         return args[idx];
     }
 
