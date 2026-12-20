@@ -147,11 +147,13 @@ java -ea -cp "build/examples:build/checks:$jar" PathRegression build/reports
 for k in 0 1 2 3; do
     report "bindings-k$k" BindingCases,BindingBox "k:$k"
     report "demand-k$k" DemandCases,DemandBox,DemandCell "k:$k"
+    report "returns-k$k" ReturnCases,ReturnBox "k:$k"
     report "exceptions-k$k" ExceptionCases,ExBox,ExHolder "k:$k"
     report "null-k$k" NullCases,NullBox "k:$k"
 done
 java -ea -cp "build/examples:build/checks:$jar" BindingRegression build/reports
 java -ea -cp "build/examples:build/checks:$jar" DemandRegression build/reports
+java -ea -cp "build/examples:build/checks:$jar" ReturnRegression build/reports
 java -ea -cp "build/examples:build/checks:$jar" ExceptionRegression build/reports
 
 # Stage 3: bounded bitvector symbolic execution, completeness and isolated JVM replay.

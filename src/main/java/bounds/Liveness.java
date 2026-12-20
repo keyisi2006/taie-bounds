@@ -140,12 +140,13 @@ final class Liveness {
                 }
                 Var read = paths.reads.get(s);
                 if (read != null) include(out, plan, read);
-                for (Var v : paths.generated.getOrDefault(s, Set.of())) include(out, plan, v);
+                for (Var v : paths.written.getOrDefault(s, Set.of())) include(out, plan, v);
+                for (Var v : paths.returned.getOrDefault(s, Set.of())) include(out, plan, v);
                 for (Stmt next : cfg.getSuccsOf(s)) changed |= union(available.get(next), out);
                 for (Stmt handler : plan.heap.owner.exceptions.handlers(s)) {
                     BitSet failed = (BitSet) available.get(s).clone();
                     // A call can write fields before throwing, but cannot return a result.
-                    for (Var v : paths.generated.getOrDefault(s, Set.of())) include(failed, plan, v);
+                    for (Var v : paths.written.getOrDefault(s, Set.of())) include(failed, plan, v);
                     changed |= union(available.get(handler), failed);
                 }
             }

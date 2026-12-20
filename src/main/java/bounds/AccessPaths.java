@@ -30,7 +30,10 @@ final class AccessPaths {
     final Map<Stmt, List<Update>> updates = new HashMap<>();
     final Map<Stmt, Set<Var>> uses = new HashMap<>();
     final Map<Invoke, Map<Instance, FieldFlow>> flows = new HashMap<>();
-    final Map<Invoke, Set<Var>> generated = new HashMap<>();
+    // A callee can modify fields before throwing. Return projections apply
+    // only to the normal successor, even when the result is a reference.
+    final Map<Invoke, Set<Var>> written = new HashMap<>();
+    final Map<Invoke, Set<Var>> returned = new HashMap<>();
     final Map<Invoke, Set<Var>> clobbers = new HashMap<>();
 
     Collection<Var> variables() { return cells.values(); }
@@ -90,16 +93,22 @@ final class AccessPaths {
                     if (s instanceof Invoke call) {
                         var dispatch = heap.owner.calls.get(call);
                         if (dispatch == null) continue;
+                        // Keep final fields across wrappers such as return g(p).
+                        // This only selects candidates, never asserts an equality.
+                        var ir = heap.owner.cfg.getIR();
+                        Var result = call.getResult();
+                        boolean forwards = result != null && ir.getReturnVars().contains(result);
                         for (var target : dispatch.targets()) {
                             var callee = plans.get(target.owner()).paths;
                             changed |= paths.effects.addAll(callee.effects);
                             for (var key : List.copyOf(callee.cells.keySet())) {
                                 Var base = actual(target.owner(), call, key.base);
-                                if (base != null && !key.field.isFinal())
-                                    changed |= paths.add(heap, new Path(base, key.field));
+                                if (base == null) continue;
+                                if (key.field.isFinal() && !(forwards && ir.isThisOrParam(base)
+                                        && !heap.reassigned.contains(base))) continue;
+                                changed |= paths.add(heap, new Path(base, key.field));
                             }
                             // Carry demand backwards through reference-valued returns.
-                            Var result = call.getResult();
                             if (result != null && result.getType() instanceof ClassType) {
                                 for (var key : List.copyOf(paths.cells.keySet())) {
                                     if (key.base != result) continue;
@@ -116,10 +125,11 @@ final class AccessPaths {
             }
         } while (changed);
 
-        for (HeapPlan heap : plans.values()) {
-            heap.paths.prepare(heap, plans, pointers);
-        }
+        var returns = new ReturnLiveness();
+        for (HeapPlan heap : plans.values())
+            heap.paths.prepare(heap, plans, pointers, returns);
         for (HeapPlan heap : plans.values()) heap.paths.effects.clear();
+        returns.solve(plans.values());
     }
 
     void use(Stmt s, Var v) {
@@ -130,7 +140,8 @@ final class AccessPaths {
         updates.computeIfAbsent(s, ignored -> new ArrayList<>()).add(new Update(v, source, weak));
     }
 
-    private void prepare(HeapPlan heap, Map<Instance, HeapPlan> plans, PointerAnalysis pointers) {
+    private void prepare(HeapPlan heap, Map<Instance, HeapPlan> plans, PointerAnalysis pointers,
+                         ReturnLiveness returns) {
         var owner = heap.owner;
         for (Stmt s : owner.cfg.getIR()) {
             if (s.getDef().orElse(null) instanceof Var dst && dst.getType() instanceof ClassType) {
@@ -143,7 +154,7 @@ final class AccessPaths {
             }
             if (s instanceof Invoke call && owner.calls.containsKey(call)) {
                 for (var edge : owner.calls.get(call).targets())
-                    bind(heap, call, plans.get(edge.owner()), edge, pointers);
+                    bind(heap, call, plans.get(edge.owner()), edge, pointers, returns);
             }
             if (!(s instanceof FieldStmt<?, ?> op) || op.isStatic()) continue;
             Access a = owner.accesses.get(op);
@@ -169,7 +180,7 @@ final class AccessPaths {
     }
 
     private void bind(HeapPlan heap, Invoke call, HeapPlan target, PointerAnalysis.Target edge,
-                      PointerAnalysis pointers) {
+                      PointerAnalysis pointers, ReturnLiveness returns) {
         var callee = target.paths;
         for (var e : cells.entrySet()) {
             var path = e.getKey();
@@ -183,7 +194,7 @@ final class AccessPaths {
             if (callee.effects.stream().anyMatch(a::mayAlias))
                 clobbers.computeIfAbsent(call, ignored -> new HashSet<>()).add(e.getValue());
         }
-        var flow = FieldFlow.plan(heap, call, target, edge, pointers);
+        var flow = FieldFlow.plan(heap, call, target, edge, pointers, returns);
         if (!flow.empty()) flows.computeIfAbsent(call, ignored -> new HashMap<>()).put(target.owner, flow);
     }
 

@@ -73,7 +73,12 @@ final class FieldFlow {
         return entry.bindings.isEmpty() && entry.alternatives.isEmpty() && outputs.isEmpty() && returns.isEmpty();
     }
 
-    static FieldFlow plan(HeapPlan caller, Invoke site, HeapPlan callee, Target edge, PointerAnalysis pointers) {
+    Projection onReturn(Return ret) {
+        return returns.computeIfAbsent(ret, ignored -> new Projection());
+    }
+
+    static FieldFlow plan(HeapPlan caller, Invoke site, HeapPlan callee, Target edge,
+                          PointerAnalysis pointers, ReturnLiveness liveness) {
         if (callee.paths.cells.isEmpty() && caller.paths.cells.isEmpty()) return EMPTY;
         var flow = new FieldFlow();
         var in = caller.paths;
@@ -101,13 +106,19 @@ final class FieldFlow {
             // A rebinding changes what param.f denotes. A new allocation at
             // the same site changes what the regular heap coordinate denotes.
             if (callee.reassigned.contains(formal)) continue;
-            boolean toPath = path != null && base != site.getResult()
-                    && in.clobbers.getOrDefault(site, Set.of()).contains(path);
+            boolean sameBase = fromPath && base != site.getResult();
+            boolean toPath = sameBase && in.clobbers.getOrDefault(site, Set.of()).contains(path);
             boolean toHeap = cell != null && edge.retained(formal) != null && callee.writes.contains(loc);
-            if (!toPath && !toHeap) continue;
+            if (!toPath && !toHeap) {
+                // The two paths still denote the same field. Export their
+                // relation to the result only if the caller needs it later.
+                if (sameBase && !callee.owner.cfg.getIR().getMethod().isConstructor())
+                    liveness.candidate(caller, site, path, callee, param, flow);
+                continue;
+            }
             if (toPath) {
                 flow.outputs.add(new Binding(param, path));
-                in.generated.computeIfAbsent(site, ignored -> new HashSet<>()).add(path);
+                in.written.computeIfAbsent(site, ignored -> new HashSet<>()).add(path);
             }
             if (toHeap) flow.outputs.add(new Binding(param, cell));
             out.snapshots.add(param);
@@ -128,7 +139,7 @@ final class FieldFlow {
                 flow.entry.link(path, field);
                 if (site.getResult() != base && edge.retained(arg.getKey()) != null && callee.writes.contains(loc)) {
                     flow.outputs.add(new Binding(field, path));
-                    in.generated.computeIfAbsent(site, ignored -> new HashSet<>()).add(path);
+                    in.written.computeIfAbsent(site, ignored -> new HashSet<>()).add(path);
                 }
             }
         }
@@ -157,14 +168,14 @@ final class FieldFlow {
             Var heapDest = locs.size() == 1 && !locs.get(0).summary() && edge.output(locs.get(0))
                     ? caller.cells.get(locs.get(0)) : null;
             if (dest == null && heapDest == null) continue;
-            var projection = returns.computeIfAbsent(ret, ignored -> new Projection());
+            var projection = onReturn(ret);
             Var path = e.getValue();
             callee.paths.use(ret, path);
             // Returning a reference creates no heap write. Bind its post-state
             // to a known cell only if the return actually identifies that cell.
             projection.link(path, heapDest);
             if (dest != null) {
-                caller.paths.generated.computeIfAbsent(site, ignored -> new HashSet<>()).add(dest);
+                caller.paths.returned.computeIfAbsent(site, ignored -> new HashSet<>()).add(dest);
                 projection.link(path, dest);
                 if (locs.stream().allMatch(loc -> callee.carries(edge, loc)))
                     projection.read(callee, access, dest);
