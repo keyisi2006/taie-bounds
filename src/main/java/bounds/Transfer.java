@@ -3,7 +3,6 @@ package bounds;
 import pascal.taie.analysis.graph.cfg.CFGEdge;
 import pascal.taie.ir.exp.*;
 import pascal.taie.ir.stmt.*;
-import pascal.taie.language.type.ArrayType;
 
 import static bounds.Dimensions.*;
 import static bounds.Octagon.Range;
@@ -60,8 +59,12 @@ final class Transfer {
             Range result = heap.owner.model.enumResult(call);
             if (result != null) return call.getResult() == null ? in : in.assign(call.getResult(), result);
         }
+        if (heap.enabled && !(stmt instanceof StoreField)) in = heap.paths.apply(stmt, in);
+        if (stmt instanceof Invoke call) {
+            Var source = JavaModel.arrayClone(call);
+            if (source != null) return call.getResult() == null ? in : copy(in, call.getResult(), source);
+        }
         if (heap.enabled) {
-            if (!(stmt instanceof StoreField)) in = heap.paths.apply(stmt, in);
             if (stmt instanceof New n && n.getRValue() instanceof NewInstance) return heap.allocate(n, in);
             if (stmt instanceof StoreField store) return heap.store(store, in);
             if (stmt instanceof LoadField load) return heap.load(load, in);
@@ -75,7 +78,7 @@ final class Transfer {
         if (!(stmt instanceof DefinitionStmt<?, ?> def)
                 || !(def.getLValue() instanceof Var lhs) || lhs.isConst()) return in;
         RValue rhs = def.getRValue();
-        if (lhs.getType() instanceof ArrayType) {
+        if (heap.owner.model.carriesLength(lhs)) {
             if (rhs instanceof NewArray a) return allocate(in, lhs, a.getLength());
             if (rhs instanceof NewMultiArray a) {
                 for (Var size : a.getLengths()) {
@@ -84,8 +87,8 @@ final class Transfer {
                 }
                 return copy(in, lhs, a.getLength(0));
             }
-            if (rhs instanceof Var v && v.getType() instanceof ArrayType) return copy(in, lhs, v);
-            if (rhs instanceof CastExp c && c.getValue().getType() instanceof ArrayType)
+            if (rhs instanceof Var v && heap.owner.model.carriesLength(v)) return copy(in, lhs, v);
+            if (rhs instanceof CastExp c && heap.owner.model.carriesLength(c.getValue()))
                 return copy(in, lhs, c.getValue());
             return in.forget(lhs);
         }

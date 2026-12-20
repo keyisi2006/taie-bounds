@@ -8,7 +8,6 @@ import pascal.taie.ir.exp.NewMultiArray;
 import pascal.taie.ir.exp.Var;
 import pascal.taie.ir.stmt.*;
 import pascal.taie.language.classes.JField;
-import pascal.taie.language.type.ArrayType;
 import pascal.taie.language.type.IntType;
 
 import java.util.*;
@@ -59,7 +58,7 @@ final class HeapPlan {
             if (s.getDef().orElse(null) instanceof Var v && numeric(v)) {
                 // Known calls get their inputs below. An opaque result is
                 // unconstrained, even when a later access needs its value.
-                if (!(s instanceof Invoke)) {
+                if (!(s instanceof Invoke call) || JavaModel.arrayClone(call) != null) {
                     var sources = dependencies.computeIfAbsent(v, ignored -> new LinkedHashSet<>());
                     for (var use : s.getUses()) if (use instanceof Var u && numeric(u)) sources.add(u);
                 }
@@ -173,8 +172,8 @@ final class HeapPlan {
                 || ((InstanceField) loc).object().equals(edge.exact().get(base)));
     }
 
-    private static boolean numeric(Var v) {
-        return !v.isConst() && (Dimensions.integer(v) || v.getType() instanceof ArrayType);
+    private boolean numeric(Var v) {
+        return !v.isConst() && (Dimensions.integer(v) || owner.model.carriesLength(v));
     }
 
     private boolean require(Var v) { return numeric(v) && locals.add(v); }

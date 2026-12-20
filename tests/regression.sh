@@ -147,6 +147,7 @@ java -ea -cp "build/examples:build/checks:$jar" PathRegression build/reports
 for k in 0 1 2 3; do
     report "bindings-k$k" BindingCases,BindingBox "k:$k"
     report "exceptions-k$k" ExceptionCases,ExBox,ExHolder "k:$k"
+    report "null-k$k" NullCases,NullBox "k:$k"
 done
 java -ea -cp "build/examples:build/checks:$jar" BindingRegression build/reports
 java -ea -cp "build/examples:build/checks:$jar" ExceptionRegression build/reports
@@ -159,6 +160,8 @@ smt_report() {
         -a "bounds=$options" --output "build/reports/$name.tsv" > "build/reports/$name.log"
     grep '^bounds ' "build/reports/$name.log"
 }
+smt_report smt-null NullCases,NullBox 'smt:true;smt-verify:true'
+java -ea -cp "build/examples:build/checks:$jar" NullRegression build/reports
 smt_report smt-cases SmtCases 'smt:true;smt-verify:true'
 # Verify automatic discovery of smt-native next to the JAR without -Djava.library.path.
 java -jar "$jar" -cp build/examples --input-classes SmtCases \

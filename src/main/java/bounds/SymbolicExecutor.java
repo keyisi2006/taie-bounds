@@ -144,7 +144,7 @@ final class SymbolicExecutor {
                 loadReference(state, load, ref, array, index);
                 return false;
             }
-            if (state.original.containsKey(ref)) state.reads.add(new Read(ref, index));
+            if (state.original.containsKey(ref.origin)) state.reads.add(new Read(ref.origin, index));
             var value = v.arrays.select(array.contents(), index);
             frame.env.put(load.getLValue(), new IntValue(v.narrow(value, element)));
         } else {
@@ -178,7 +178,7 @@ final class SymbolicExecutor {
             }
             if (!queries.assume(state, v.bool.not(match))) return;
         }
-        if (state.original.containsKey(ref)) throw new Unsupported("reference-array-load");
+        if (state.original.containsKey(ref.origin)) throw new Unsupported("reference-array-load");
         state.top().env.put(load.getLValue(), Ref.NULL);
         followEdges(state);
     }
@@ -253,6 +253,17 @@ final class SymbolicExecutor {
         if (call.getInvokeExp() instanceof InvokeInstanceExp expression) {
             receiver = readRef(caller, expression.getBase());
             if (!nonNull(state, receiver)) return;
+        }
+        if (JavaModel.arrayClone(call) != null) {
+            // ArrayObject is immutable. A new identity shares the snapshot
+            // until a store replaces one heap entry. Elements stay aliased.
+            if (call.getResult() != null) {
+                var clone = new Ref(receiver.type, receiver);
+                state.heap.put(clone, array(state, receiver));
+                caller.env.put(call.getResult(), clone);
+            }
+            followEdges(state);
+            return;
         }
         if (PointerAnalysis.objectConstructor(call) || libraryCall(caller, call)) {
             followEdges(state);

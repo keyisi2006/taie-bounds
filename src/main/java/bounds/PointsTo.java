@@ -1,6 +1,7 @@
 package bounds;
 
 import pascal.taie.ir.exp.*;
+import pascal.taie.ir.stmt.If;
 import pascal.taie.ir.stmt.New;
 import pascal.taie.language.classes.JField;
 import pascal.taie.language.type.ReferenceType;
@@ -56,9 +57,7 @@ final class PointsTo {
         static Refs of(Obj obj) { return new Refs(Set.of(obj), true, false); }
         boolean unknown() { return objects.contains(Obj.UNKNOWN); }
 
-        Refs nonNull() {
-            return objects.isEmpty() ? NON_NULL : new Refs(objects, latest, false);
-        }
+        boolean onlyNull() { return nullable && objects.isEmpty(); }
 
         Refs join(Refs other) {
             if (equals(other)) return this;
@@ -140,8 +139,35 @@ final class PointsTo {
         Refs read(Loc loc) { return refs.getOrDefault(loc, Refs.TOP); }
 
         Refs read(Var var) {
-            if (var.isConst() && var.getConstValue() instanceof NullLiteral) return Refs.NULL;
+            if (var.isConst()) return var.getConstValue() instanceof NullLiteral ? Refs.NULL : Refs.NON_NULL;
             return read(new Local(var));
+        }
+
+        // The empty set with nullable=true is exactly null. An unknown
+        // non-null object still has UNKNOWN in its points-to set.
+        State assumeNull(Var v, boolean isNull) {
+            Refs refs = read(v);
+            if (isNull ? !refs.nullable : refs.onlyNull()) return null;
+            if (isNull ? refs.onlyNull() : !refs.nullable) return this;
+            State out = copy();
+            out.set(v, isNull ? Refs.NULL : new Refs(refs.objects, refs.latest, false));
+            return out;
+        }
+
+        State branch(If test, boolean taken) {
+            var cond = test.getCondition();
+            Var x = cond.getOperand1(), y = cond.getOperand2();
+            if (!(x.getType() instanceof ReferenceType) || !(y.getType() instanceof ReferenceType)) return this;
+            boolean equal = (cond.getOperator() == ConditionExp.Op.EQ) == taken;
+            if (x == y) return equal ? this : null;
+            Refs a = read(x), b = read(y);
+            if (a.onlyNull()) return assumeNull(y, equal);
+            if (b.onlyNull()) return assumeNull(x, equal);
+            // x == y propagates definite non-nullness in either direction.
+            // x != y alone says nothing when both may be non-null.
+            if (equal && !a.nullable) return assumeNull(y, false);
+            if (equal && !b.nullable) return assumeNull(x, false);
+            return this;
         }
 
         void write(Loc loc, Refs value) {

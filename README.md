@@ -251,10 +251,16 @@ make pointer-demo
 [PointsTo](src/main/java/bounds/PointsTo.java) 与 [PointerAnalysis](src/main/java/bounds/PointerAnalysis.java) 采用分配点抽象、工作队列、调用时传堆和返回时恢复局部变量的流敏感、上下文敏感指针分析。
 
 - 每个普通对象的 `new` 语句对应一个 `Obj`，跨上下文共享身份。外部入口的 `this` 和对象形参有单独的符号对象，不同外部对象可能别名。静态字段按解析出的字段声明区分。
-- 每个程序点记录局部引用、实例引用字段和静态引用字段的 points-to 集合。复制和类型转换传播集合，汇合取并集。单独记录引用是否可能为 `null`，防止把 `flag ? x : null` 误当成必定传入 `x`。未建模的来源为未知。对未知对象的字段写入可能影响相同声明的所有对象。
+- 每个程序点记录局部引用、实例引用字段和静态引用字段的 points-to 集合。复制和类型转换传播集合，汇合取并集。引用的非空候选集合与 `nullable` 位共同表示确定为空、确定非空和两者皆可能。未知来源的非空引用保留一个未知对象，区别于确定为空的空集合。未建模的来源为未知。对未知对象的字段写入可能影响相同声明的所有对象。
 - 每个分配点沿执行路径维护 `ZERO / ONE / MANY`。多次执行同一条 `new` 时，旧引用仍在集合里，但失去“确定指向最近一次分配”的标记。被调方法重用该分配点时，返回后也会撤销调用者旧引用的标记。目标唯一且对象唯一或确定为最新实例时可强更新。旧实例可能仍被读取的字段另保留弱更新的汇总值，避免从同一分配点错误推出两个不同实例的字段值相等。
 - [CallGraph](src/main/java/bounds/CallGraph.java) 提供类层次调用图，用于选择入口、识别递归和处理未知接收者。指针分析按实际接收者集合派发虚调用和接口调用，按目标方法分组接收者，并传入相应的实参，同时保留未知子类和库代码可能产生的影响。
 - 第一阶段保守地沿数值分支的所有普通出边传播；第二阶段可排除数值上不可达的路径，不会反过来修改 points-to 集合。
+
+#### null 条件与数组复制
+
+- 对 `x == null` 和 `x != null` 分别收紧两条控制流边上的引用状态。比较两个引用时，若一侧确定为空，也能收紧另一侧。相等分支还可以传递确定非空的信息。成功解引用意味着基址非空，因基址为空而抛出 `NullPointerException` 的分支则保留基址为空的状态。若循环或其他前驱引入新候选，之前被排除的边可以重新开放。
+- [BoundsSolver](src/main/java/bounds/BoundsSolver.java) 在上升和下降迭代中均使用指针分析收敛后排除的分支。确定为空的解引用没有正常后继。报告仍按数组访问语句的入口判断可达性，因此语句本身可达、但空指针异常先于下标检查发生的情况可能显示为 `UNKNOWN`。汇合时不分开保存空与非空路径的数值状态。
+- [JavaModel](src/main/java/bounds/JavaModel.java) 仅识别数组接收者上的无参 `Object.clone()`。正常返回的数组非空，其外层长度等于复制时的原数组长度，原有字段约束继续有效。Tai-e IR 常先把返回值放入 `Object` 临时变量再强转。对单一定义的临时变量及其局部复制，按需保留长度维度。普通类自定义的 `clone()` 沿原调用规则处理。
 
 ### 两阶段共用的异常控制流
 
@@ -308,7 +314,7 @@ if (x >= 0 && x <= a.length / 2) {
 前两阶段完成后，若启用 `smt:true` 且仍有 `UNKNOWN` 访问点，Stage 3 逐个针对未解决的 `(方法, 语句, 上下文)` 启动独立 Z3 求解会话。
 
 - [SymbolicProgram](src/main/java/bounds/SymbolicProgram.java) 复用第一阶段的调用边、上下文身份与 CFG，为每个目标访问点计算反向可达的语句与入口集合，搜索期间剪除不可能到达目标的状态。自然循环回边通过支配树识别，异常处理器内的循环通过后向索引边兜底。
-- [SymbolicState](src/main/java/bounds/SymbolicState.java) 维护调用栈、路径约束 `pathCondition`、符号堆与字段表。与抽象解释不同，每次执行 `new` 都创建独立的运行时引用身份，可直接强更新；数组同时建模长度与元素内容（原始数组使用 SMT 数组理论 `select`/`store`，引用数组按最近一次写入索引分叉）。
+- [SymbolicState](src/main/java/bounds/SymbolicState.java) 维护调用栈、路径约束 `pathCondition`、符号堆与字段表。与抽象解释不同，每次执行 `new` 都创建独立的运行时引用身份，可直接强更新；数组同时建模长度与元素内容（原始数组使用 SMT 数组理论 `select`/`store`，引用数组按最近一次写入索引分叉）。数组 `clone()` 为副本建立独立身份，保留复制时的长度、元素内容和元素引用。写入一个数组不会改变另一个数组的槽位。通过副本读取输入数组的元素也会记录到原始输入，供稀疏反例重放。
 - [Bitvectors](src/main/java/bounds/Bitvectors.java) 全面采用 32 位位向量（`BV32`）精确建模 JVM `int` 语义，包括二进制补码溢出回绕（如 `Integer.MAX_VALUE + 1` 与 `Integer.MIN_VALUE / -1`）、向零截断的有符号除法与取余、按低 5 位掩码的移位、位运算以及 `boolean`/`byte`/`short`/`char` 的截断与符号/零扩展。
 - [SymbolicInputs](src/main/java/bounds/SymbolicInputs.java) 为入口方法生成符号参数状态，对兼容的引用参数按等价类划分别名与 `null` 分支，对类参数尝试已知具体子类的构造器；求得 SAT 模型后将入口状态逆向序列化为 JSON，大数组仅输出长度与被读取过的元素以防内存膨胀。
 - [SymbolicQueries](src/main/java/bounds/SymbolicQueries.java) 与 [SymbolicExecutor](src/main/java/bounds/SymbolicExecutor.java) 采用广度优先搜索，按需检验路径可行性。到达目标访问点时先检查 `Φ ∧ (i < 0 ∨ i >= length)`：若 SAT，在保留无约束模型有效性的前提下尝试缩短数组长度至 ≤16 以输出紧凑反例；若未越界，则附加 `0 <= i < length` 沿正常路径继续执行，并对前置数组访问、除零、负长度分配、空指针、类型转换和异常捕获按 JVM 异常优先级建模。
@@ -403,6 +409,8 @@ if (x >= 0 && x <= a.length / 2) {
 `small` 与 `large` 分别把 `(i, data.length) = (0, 1)` 和 `(4, 5)` 传给 `write`。在 `K=0` 合并两条调用边后仍有 `0 <= i` 且 `i - data.length <= -1`。`first` 和 `last` 在调用 `use` 前多经过一层 `relay`，所以 `K=1` 也会在 `use` 内遇到相同的合并。运行 `./jbounds examples/BindingCases.java -k 1 --no-smt` 可以复现。
 
 [ExceptionRegression.java](tests/ExceptionRegression.java) 在 `K=0..3`、关闭 SMT 时检查 [ExceptionCases.java](examples/ExceptionCases.java) 中的 28 个访问点，覆盖赋值失败、跨方法堆写、捕获顺序、重抛、递归、循环和 `finally`，并用 JVM 复现 5 个未捕获的越界。用 `./jbounds examples/ExceptionCases.java -k 3 --no-smt` 对比，同一份代码在 `ee67fea` 上有 2 个 `SAFE`、25 个 `UNKNOWN`、1 个 `UNREACHABLE`，加入异常边后分别为 16、6、6。剩下的 6 个访问点还包括 `bounds(1)` 中由程序自己捕获的越界。
+
+[NullRegression.java](tests/NullRegression.java) 在 `K=0..3` 下检查 [NullCases.java](examples/NullCases.java) 的 40 个访问点。运行 `./jbounds examples/NullCases.java -k 3 --no-smt`，与 `6a0caec` 相比，`SAFE` 从 8 个增至 18 个，`UNREACHABLE` 从 1 个增至 10 个，`UNKNOWN` 从 31 个降至 12 个。改用 `--verify` 可验证浅拷贝、连续复制和稀疏输入等用例中的 10 个越界反例。
 
 ## 性能
 

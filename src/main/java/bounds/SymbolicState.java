@@ -30,7 +30,13 @@ final class SymbolicState {
     static final class Ref implements Value {
         static final Ref NULL = new Ref(null);
         final ReferenceType type;
-        Ref(ReferenceType type) { this.type = type; }
+        // Reads of a copy still depend on the original symbolic input.
+        final Ref origin;
+        Ref(ReferenceType type) { this(type, null); }
+        Ref(ReferenceType type, Ref source) {
+            this.type = type;
+            origin = source == null ? this : source.origin;
+        }
     }
 
     record Field(Ref base, JField declaration) {}

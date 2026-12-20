@@ -101,7 +101,7 @@ final class ExceptionFlow {
 
     // Implicit failures occur before a definition commits. Calls which throw
     // after entering a callee are handled via that callee's exceptional exit.
-    static List<Kind> implicit(Stmt s, boolean nullable, boolean barrier) {
+    static List<Kind> implicit(Stmt s, boolean barrier) {
         List<Kind> kinds = new ArrayList<>();
         if (barrier) kinds.add(new Kind(World.get().getTypeSystem().getClassType("java.lang.Error"), false));
         var array = Dimensions.access(s);
@@ -123,7 +123,8 @@ final class ExceptionFlow {
         } else if (s instanceof Cast c && c.getRValue().getCastType() instanceof ReferenceType) {
             kinds.add(Kind.known("ClassCastException"));
         }
-        if (nullable) kinds.add(Kind.known("NullPointerException"));
+        if (s instanceof Invoke call && JavaModel.arrayClone(call) != null)
+            kinds.add(Kind.known("OutOfMemoryError"));
         return kinds;
     }
 }

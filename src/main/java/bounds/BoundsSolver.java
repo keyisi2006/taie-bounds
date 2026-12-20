@@ -192,7 +192,7 @@ final class BoundsSolver {
             queued.remove(p);
             Frame f = p.frame;
             if (--f.remaining < 0) throw new Budget("iteration-budget");
-            if (graph != null && p.stmt instanceof Invoke call) {
+            if (graph != null && p.stmt instanceof Invoke call && !f.instance.nullReceivers.contains(call)) {
                 var links = f.calls.computeIfAbsent(call, site -> connect(p, site));
                 for (Link link : links) {
                     Frame target = link.target;
@@ -292,6 +292,10 @@ final class BoundsSolver {
     private Octagon successor(Frame caller, CFGEdge<Stmt> edge) {
         Body body = caller.body;
         Stmt s = body.callBefore.getOrDefault(edge.source(), edge.source());
+        // Apply the pointer fixpoint in both ascending and descending passes,
+        // including the folded call/if case where s is the call.
+        if (caller.instance.blockedBranches.contains(edge) || caller.instance.nullReceivers.contains(s))
+            return null;
         Octagon before = caller.at(s);
         if (before == null) return null;
         // A folded call/if consumes the result in the call's work layout.
@@ -301,7 +305,8 @@ final class BoundsSolver {
     }
 
     private Octagon transfer(Frame caller, Stmt s, CFGEdge<Stmt> edge, Octagon before) {
-        if (graph == null || !(s instanceof Invoke call) || caller.instance.model.enumResult(call) != null)
+        if (graph == null || !(s instanceof Invoke call) || caller.instance.model.enumResult(call) != null
+                || JavaModel.arrayClone(call) != null)
             return caller.transfer.edge(edge, caller.transfer.statement(s, before));
 
         // An unknown target can return normally with any value. A known target

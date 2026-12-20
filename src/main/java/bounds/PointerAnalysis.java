@@ -2,6 +2,7 @@ package bounds;
 
 import pascal.taie.World;
 import pascal.taie.analysis.graph.cfg.CFG;
+import pascal.taie.analysis.graph.cfg.CFGEdge;
 import pascal.taie.ir.exp.*;
 import pascal.taie.ir.stmt.*;
 import pascal.taie.language.classes.JField;
@@ -57,6 +58,8 @@ final class PointerAnalysis {
         final BitSet incoming = new BitSet();
         final BitSet created = new BitSet();
         final ExceptionFlow exceptions;
+        final Set<CFGEdge<Stmt>> blockedBranches = new HashSet<>();
+        final Set<Stmt> nullReceivers = new HashSet<>();
         boolean root;
 
         Instance(CFG<Stmt> cfg, List<Invoke> context, Set<Stmt> barriers, JavaModel model) {
@@ -156,21 +159,37 @@ final class PointerAnalysis {
                 continue;
             }
             Var base = ExceptionFlow.dereferenced(s);
-            boolean nullable = base != null && input.read(base).nullable();
-            if (owner.exceptions.needed()) {
-                for (Kind kind : ExceptionFlow.implicit(s, nullable, owner.barriers.contains(s)))
-                    raise(node, input, kind, Refs.NON_NULL, true);
+            if (base != null && input.read(base).nullable()) {
+                if (owner.exceptions.needed())
+                    raise(node, input.assumeNull(base, true), Kind.known("NullPointerException"), Refs.NON_NULL, true);
+                input = input.assumeNull(base, false);
+                if (input == null) {
+                    owner.nullReceivers.add(s);
+                    continue;
+                }
             }
-            // A dereference can enter its normal transfer (or a callee)
-            // only with a non-null receiver. A failing access keeps the input.
-            if (nullable && !base.isConst()) {
-                input = input.copy();
-                input.set(base, input.read(base).nonNull());
+            // A later predecessor may make an initially null receiver non-null.
+            if (base != null) owner.nullReceivers.remove(s);
+            boolean safeCast = s instanceof Cast cast
+                    && (input.read(cast.getRValue().getValue()).onlyNull() || model.safeCloneCast(cast));
+            if (owner.exceptions.needed() && !safeCast) {
+                for (Kind kind : ExceptionFlow.implicit(s, owner.barriers.contains(s)))
+                    raise(node, input, kind, Refs.NON_NULL, true);
             }
             State output = transfer(node, input);
             if (output == null) continue;
-            for (Stmt next : owner.cfg.getSuccsOf(s)) {
-                if (next != owner.cfg.getExit()) offer(new Node(owner, next), output);
+            if (s instanceof If test) {
+                for (var edge : owner.cfg.getOutEdgesOf(s)) {
+                    State refined = output.branch(test, edge.getKind() == CFGEdge.Kind.IF_TRUE);
+                    if (refined == null) owner.blockedBranches.add(edge);
+                    else {
+                        owner.blockedBranches.remove(edge);
+                        offer(new Node(owner, edge.target()), refined);
+                    }
+                }
+            } else {
+                for (Stmt next : owner.cfg.getSuccsOf(s))
+                    if (next != owner.cfg.getExit()) offer(new Node(owner, next), output);
             }
         }
         for (var owner : instances.values()) {
@@ -230,7 +249,10 @@ final class PointerAnalysis {
 
     private void explicit(Node node, State in, Var operand) {
         Refs refs = in.read(operand);
-        if (refs.nullable()) raise(node, in, Kind.known("NullPointerException"), Refs.NON_NULL, true);
+        if (refs.nullable())
+            raise(node, in.assumeNull(operand, true), Kind.known("NullPointerException"), Refs.NON_NULL, true);
+        in = in.assumeNull(operand, false);
+        if (in == null) return;
         for (Obj obj : refs.objects()) {
             Kind kind = obj.site() != null ? new Kind(((NewInstance) obj.site().getRValue()).getType(), true)
                     : operand.getType() instanceof ClassType c ? new Kind(c, false) : ExceptionFlow.any();
@@ -283,6 +305,8 @@ final class PointerAnalysis {
             // have unknown provenance. They must not retain the old local value.
             var out = in.copy();
             Refs refs = stmt instanceof New ? Refs.NON_NULL
+                    : stmt instanceof AssignLiteral lit
+                        ? (lit.getRValue() instanceof NullLiteral ? Refs.NULL : Refs.NON_NULL)
                     : stmt instanceof Copy copy ? in.read(copy.getRValue())
                     : stmt instanceof Cast cast ? in.read(cast.getRValue().getValue()) : Refs.TOP;
             out.set(var, refs);
@@ -292,11 +316,15 @@ final class PointerAnalysis {
     }
 
     private State invoke(Node node, State in, Invoke call) {
-        // The active-use barrier has already run. Neither enum operation
-        // mutates the heap, and System.exit has no normal continuation.
-        if (model.enumResult(call) != null || JavaModel.exits(call)) {
+        // The active-use barrier has already run. Array clones and
+        // enum values create non-null arrays without changing the old heap.
+        if (JavaModel.arrayClone(call) != null || model.enumResult(call) != null || JavaModel.exits(call)) {
             node.owner.calls.put(call, new Calls(List.of(), false));
-            return JavaModel.exits(call) ? null : in;
+            if (JavaModel.exits(call)) return null;
+            if (call.getResult() == null || !(call.getResult().getType() instanceof ReferenceType)) return in;
+            State out = in.copy();
+            out.set(call.getResult(), Refs.NON_NULL);
+            return out;
         }
         Map<JMethod, Refs> targets = new LinkedHashMap<>();
         boolean opaque = resolve(call, in, targets);
