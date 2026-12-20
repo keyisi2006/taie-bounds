@@ -345,7 +345,7 @@ if (x >= 0 && x <= a.length / 2) {
 
 ## 回归实验
 
-[边界回归](tests/boundaries.sh) 随 `make test` 执行。它有意从输入中移除两个依赖类，用已有的 ASM 生成仅由 `switch` 默认边回跳的循环，并检查构造器、接口与枚举初始化、分配异常、Lambda、多态目标顺序、反例重放与缩短、报告定位和 CLI 临时目录清理。已有最新 JAR 时，可单独运行 `bash tests/boundaries.sh Tai-e/build/tai-e-all-0.5.5-SNAPSHOT.jar`。
+[边界回归](tests/boundaries.sh) 随 `make test` 执行。它有意从输入中移除部分依赖类和父接口，用已有的 ASM 生成仅由 `switch` 默认边回跳的循环，并检查构造器、接口与枚举初始化、分配异常、Lambda、多态目标顺序、反例重放与缩短、报告定位和 CLI 临时目录清理。已有最新 JAR 时，可单独运行 `bash tests/boundaries.sh Tai-e/build/tai-e-all-0.5.5-SNAPSHOT.jar`。
 
 运行 `make test` 时，[JavaRegression](tests/JavaRegression.java) 在关闭 SMT 的条件下检查 [JavaCases](examples/JavaCases.java) 和源码编译依赖，覆盖枚举 switch 映射表、固定长度、同名普通方法、倒序下标和整数回绕，并用 JVM 执行 10 个越界反例。下面汇总原有 5 组测试（前 4 组在 `smt:false` 下保留对抽象解释各配置的独立回归断言，第 5 组 [SmtRegression.java](tests/SmtRegression.java) 在 `smt:true;smt-verify:true` 下验证全量三阶段结果、预算截断、自动加载原生库、互补性及 67/68 个隔离 JVM 反例重放）。
 
@@ -463,7 +463,7 @@ if (x >= 0 && x <= a.length / 2) {
 - **符号执行建模（Stage 3）**　支持 32 位整型（`boolean`/`byte`/`short`/`char`/`int`）、一维原始类型和引用类型数组、对象字段、静态字段、类初始化、异常抛出与捕获以及 `Math.abs`/`min`/`max`。不支持 `long`/`float`/`double` 算术运算、同时分配多个维度的数组（`NewMultiArray`）、字符串和任意 `native` 方法。外部输入的引用数组可能有不同的运行时类型和任意元素，无法完整枚举。遇到任何未建模操作、有界截断或外部对象输入时，仅允许用于构造反例，禁止将目标提升为 `SAFE`。
 - **构造器入口**　形参之间可以别名，形参不能指向尚未初始化的 `this`。以非 `final` 类的构造器为入口时，实际接收者可能是覆盖了方法的子类，Stage 3 不用单一声明类型证明安全。此限制不影响在调用者中分析具体的 `new C(...)`。
 - **分配异常**　对对象和数组分配、数组 `clone()`，若当前调用栈可能捕获 `OutOfMemoryError`，Stage 3 保留正常分配路径来寻找反例，禁止仅据该路径证明安全（`smt-oom-handler`）。不预测实际可用堆大小、JVM 数组长度上限或其他资源耗尽行为。
-- **类初始化顺序**　[ClassInitialization](src/main/java/bounds/ClassInitialization.java) 将外部入口的静态字段视为未知，不推断全程序类初始化顺序。Stage 3 按新鲜 JVM 的首次主动使用顺序执行 `<clinit>` 以构造可重放反例，同时标记 `class-initializer` 防止误作通用安全证明。若类的直接或间接父接口可能有未建模的初始化副作用，Stage 3 停止该路径。前两阶段为 `E.values()` 保留分配失败和枚举初始化期间底层数组仍为空的异常边。
+- **类初始化顺序**　[ClassInitialization](src/main/java/bounds/ClassInitialization.java) 将外部入口的静态字段视为未知，不推断全程序类初始化顺序。Stage 3 按新鲜 JVM 的首次主动使用顺序执行 `<clinit>` 以构造可重放反例，同时标记 `class-initializer` 防止误作通用安全证明。Stage 3 递归检查直接和间接父接口。父接口缺失或声明了 `<clinit>` 时停止该路径，已加载且没有初始化器的 JDK 接口可以通过检查。前两阶段为 `E.values()` 保留分配失败和枚举初始化期间底层数组仍为空的异常边。
 - **反例重放**　`--verify` 默认关闭。子 JVM 会运行待测代码，请只对可信输入启用。超过 16,000,000 个元素的数组跳过分配（`SKIPPED:large-array`）。目标或待匹配栈帧缺少行号时标为 `SKIPPED:no-line-info`，建议使用 `javac -g`。跳过的反例仍保留 SMT 结论。`VERIFIED` 只能定位到调用链上的类、方法名和行号，无法区分同一行的多次访问或同名重载。
 - **检查范围**　仅检查普通数组读写（`LoadArray`/`StoreArray`）的下标合法性，不排除空指针异常，也不检查负长度分配或 `System.arraycopy` 等库方法内部越界。
 

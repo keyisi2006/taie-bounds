@@ -1,4 +1,4 @@
-/** Entrypoints analyzed without the test driver or the two missing classes. */
+/** Entrypoints analyzed without the test driver or the missing dependencies. */
 class OpenBase {
     OpenBase(int[] a) {
         int i = index();
@@ -31,6 +31,17 @@ class Trigger {
         int[] a = new int[1];
         new InitChild();
         a[index] = 1;
+    }
+}
+
+interface MissingParent {}
+interface KnownChild extends MissingParent {}
+final class WithMissingParent implements KnownChild {}
+class MissingInterfaceCase {
+    static void missingInterface() {
+        new WithMissingParent();
+        int[] a = new int[1];
+        a[1] = 1;
     }
 }
 

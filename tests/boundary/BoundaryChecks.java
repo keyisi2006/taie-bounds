@@ -45,7 +45,7 @@ public class BoundaryChecks {
     private static void results(Path dir, String run) throws Exception {
         var remaining = new HashSet<>(List.of("OpenBase", "CopyBox", "initInterface", "Early",
                 "handlerInCaller", "cloneFailure", "objectFailure", "inherited", "initMissing",
-                "catchMissing", "lambda", "fill", "readFirst", "writeFirst"));
+                "catchMissing", "missingInterface", "lambda", "fill", "readFirst", "writeFirst"));
         var lines = Files.readAllLines(dir.resolve(run + ".tsv"));
         for (String line : lines.subList(1, lines.size())) {
             String[] row = line.split("\t");
@@ -63,7 +63,7 @@ public class BoundaryChecks {
             if (run.equals("refined")) {
                 String reason = switch (name) {
                     case "OpenBase", "CopyBox" -> "object-input";
-                    case "initInterface" -> "interface-initializer";
+                    case "initInterface", "missingInterface" -> "interface-initializer";
                     case "handlerInCaller", "cloneFailure", "objectFailure" -> "oom-handler";
                     case "lambda" -> "dynamic-call";
                     default -> null;

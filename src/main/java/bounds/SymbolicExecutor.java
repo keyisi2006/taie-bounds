@@ -252,7 +252,7 @@ final class SymbolicExecutor {
     private static void checkInterfaces(JClass cls, Set<JClass> seen) {
         for (JClass iface : cls.getInterfaces()) {
             if (!seen.add(iface)) continue;
-            if (iface.isPhantom() || !iface.isApplication() || iface.getClinit() != null)
+            if (iface.isPhantom() || iface.getClinit() != null)
                 throw new Unsupported("interface-initializer");
             checkInterfaces(iface, seen);
         }
