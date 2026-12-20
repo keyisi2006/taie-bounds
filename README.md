@@ -275,6 +275,10 @@ make pointer-demo
 
 [HeapPlan](src/main/java/bounds/HeapPlan.java) 为每个方法上下文按需选取局部变量和堆位置，从下标、数组、分支和调用边界沿定义回溯，并在调用边上传播输入/输出依赖至不动点。只有整数和数组外层长度进入矩阵。普通引用由指针分析解析，数值分析用它们标识访问路径。
 
+- 对直接经由 `this` 或未重新赋值的引用形参读取的堆位置，记录所有可能的形参来源。沿调用边将形参替换为实参。只有全部来源都确定指向其他应用内分配点，才能省去这条边上的输入需求。自递归调用也会传播来源，因为实参顺序可能变化。
+- 不能确定来源、经过间接字段、涉及外部对象或汇总位置时，继续沿用原有的保守传播。被调方可能写入或重新分配的位置也保留原有需求。写集合、异常返回和调用者要求的输出不参与此剪枝。
+- 当不同调用者只提供各自需要的堆字段时，在被调方汇合前把相应字段的约束投影到 `p.f`。若形参继续传给其他方法，沿这条传参链补上所需的访问路径，包括 `final` 字段。未提供的堆字段在该调用边上仍按未知值处理。
+
 [AccessPaths](src/main/java/bounds/AccessPaths.java) 在对象字段 `(Obj, Field)` 之外按需跟踪一层访问路径 `(Var, Field)`。例如 `p.data` 对应数组外层长度。堆位置负责跨多层引用传递对象状态，访问路径则在接收者指向多个对象、汇总对象或未知对象时，仍能关联同一个引用上的重复读取。每次读取将堆信息与当前路径的约束相交。汇总位置可能代表多个值，不能直接和访问路径建立等式。
 
 - 直接写 `p.f` 会强更新该路径，对其他确定别名也强更新，对可能别名弱更新。改写引用会清除原路径，引用复制与类型转换可传递已有路径。
@@ -397,6 +401,8 @@ if (x >= 0 && x <= a.length / 2) {
 [PointerRegression.java](tests/PointerRegression.java) 检验引用链、动态派发与 64 个分配点共享 `use(IntQueue)` 的维度压力测试：两阶段分析在 `PointerCases` 上将按上下文计的安全访问从旧提交 `08473df` 的 `3 / 29` 提升至 `17 / 29`（经 `A.push` 进入 `put` 的 13 个上下文中 9 个 `SAFE`）；启用 Stage 3 后，剩余 4 个上下文中 3 个真实越界（`overflow`、`weakReference`、`externalAlias`）均给出经 JVM 验证的 3 帧反例，仅 `opaque` 保留 `UNKNOWN`。
 
 在 64 个调用者的压力测试中，`K=0` 的直接调用和 `K=1` 经由 `relay` 的间接调用都会合并到一个 `use(IntQueue q)` 上下文。两种情况下，`q.data[q.tail]` 的分析都从触及 48 维上限的 `UNKNOWN` 改进为 4 维的 `SAFE`。若在直接调用组加入一个可能传入零长度队列的混合调用点，共享条件失效，该访问保留 `UNKNOWN`，其他调用者的直接访问仍可证明安全。
+
+[DemandRegression.java](tests/DemandRegression.java) 在 `K=0..3` 下检查 [DemandCases.java](examples/DemandCases.java)。在 `K=0` 时，`left` 和 `right` 各传入一个不同的对象，`relay` 合并两条调用边。测试同时检查 `left` 不保留另一个对象的字段，以及 `read` 仍能证明 `p.i == 0`。另有两个 JVM 越界反例，覆盖递归时交换形参和经间接引用写入后抛出异常。
 
 [BindingRegression.java](tests/BindingRegression.java) 在 `K=0..3` 下检查 [BindingCases.java](examples/BindingCases.java) 的 18 个访问点。下表比较了当前分析器与修改前的 `d6a7a91` 在同一份样例上关闭 SMT 时的结果。剩余 8 个访问点都有能在 JVM 触发越界的输入。启用 `--verify` 后，分析器自动生成并回放了 7 个反例。`fromResult` 的对象数组参数暂时无法自动生成，测试代码直接构造了该输入。
 

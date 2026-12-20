@@ -35,7 +35,7 @@ final class AccessPaths {
 
     Collection<Var> variables() { return cells.values(); }
 
-    private boolean add(HeapPlan heap, Path path) {
+    boolean add(HeapPlan heap, Path path) {
         if (path.base.isConst() || cells.containsKey(path)) return false;
         var ir = heap.owner.cfg.getIR();
         int id = ir.getVars().size() + heap.cells.size() + cells.size();
@@ -79,9 +79,8 @@ final class AccessPaths {
             }
         }
         // Propagate demands through reference copies, including cast temporaries,
-        // and along mutable receiver/parameter paths. Immutable fields need
-        // no write-back through wrappers. Bind them only where both sides
-        // already observe the path.
+        // and along mutable receiver/parameter paths. HeapPlan already covers
+        // immutable fields needed to carry facts across pruned inputs.
         boolean changed;
         do {
             changed = false;

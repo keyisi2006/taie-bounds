@@ -30,7 +30,10 @@ final class HeapPlan {
     // Each group represents a single formal's field on this invocation.
     // Ungrouped locations (including summaries) retain ordinary heap semantics.
     private final Map<HeapLoc, Var> sharedBase = new HashMap<>();
-    private final Set<HeapLoc> needed = new LinkedHashSet<>();
+    // Missing key = no demand. A nonempty set lists the stable formals
+    // (including this) through which the location is read. An empty set
+    // means the demand is unconditional and subsumes any formal origins.
+    private final Map<HeapLoc, Set<Var>> needed = new LinkedHashMap<>();
     private final Map<Var, Set<Var>> dependencies = new HashMap<>();
     private final List<StoreField> stores = new ArrayList<>();
 
@@ -178,6 +181,18 @@ final class HeapPlan {
 
     private boolean require(Var v) { return numeric(v) && locals.add(v); }
 
+    private boolean need(HeapLoc loc, Var base) {
+        var origins = needed.get(loc);
+        if (origins != null && origins.isEmpty()) return false;
+        if (base == null || !owner.cfg.getIR().isThisOrParam(base) || reassigned.contains(base)
+                || !(loc instanceof InstanceField field) || field.summary() || field.object().input()
+                || owner.created.get(field.object().id())) {
+            needed.put(loc, Set.of());
+            return true;
+        }
+        return needed.computeIfAbsent(loc, ignored -> new LinkedHashSet<>()).add(base);
+    }
+
     private void traceLoads(Map<JField, Set<HeapLoc>> observed) {
         var todo = new ArrayDeque<>(locals);
         while (!todo.isEmpty()) {
@@ -188,7 +203,8 @@ final class HeapPlan {
         owner.accesses.forEach((op, access) -> {
             if (op instanceof LoadField load && locals.contains(load.getLValue())) {
                 if (owner.model.arrays.length(load) != null) return;
-                needed.addAll(access.locations());
+                Var base = op.getFieldAccess() instanceof InstanceFieldAccess field ? field.getBase() : null;
+                for (var loc : access.locations()) need(loc, base);
                 observed.computeIfAbsent(access.field(), ignored -> new LinkedHashSet<>())
                         .addAll(access.locations());
             }
@@ -209,14 +225,72 @@ final class HeapPlan {
         return changed;
     }
 
+    /** Only read-only input demand can be filtered by a formal's identity.
+     * Write effects and caller requests for outputs keep the full alias set. */
+    private record CallEdge(HeapPlan caller, Invoke site, Target target, HeapPlan callee) {
+        boolean propagate() {
+            boolean changed = false;
+            for (var loc : callee.writes)
+                if (callee.carries(target, loc)) changed |= caller.writes.add(loc);
+            for (var loc : callee.needed.keySet())
+                if (target.input(loc) && callee.carries(target, loc))
+                    changed |= propagateInput(loc);
+            for (var loc : caller.needed.keySet())
+                if (callee.writes.contains(loc) && callee.carries(target, loc))
+                    changed |= callee.need(loc, null);
+            return changed;
+        }
+
+        private boolean propagateInput(HeapLoc loc) {
+            var origins = callee.needed.get(loc);
+            if (origins.isEmpty() || callee.writes.contains(loc) || !(loc instanceof InstanceField field))
+                return caller.need(loc, null);
+
+            // Even a self edge can add origins, e.g. f(x,y) calling f(y,x).
+            boolean changed = false;
+            for (Var formal : caller == callee ? List.copyOf(origins) : origins) {
+                Obj actual = target.exact().get(formal);
+                if (actual != null && !actual.input() && !actual.equals(field.object())) continue;
+                changed |= caller.need(loc, AccessPaths.actual(callee.owner, site, formal));
+            }
+            return changed;
+        }
+
+        // At a merged entry, one caller may supply o1.f and another o2.f.
+        // Each missing cell joins to TOP. Preserve their common facts in
+        // p.f before joining, and forward that path through any wrappers.
+        boolean forwardPaths() {
+            boolean changed = false;
+            for (var entry : callee.needed.entrySet()) {
+                var loc = entry.getKey();
+                if (entry.getValue().isEmpty() || callee.writes.contains(loc)
+                        || !target.input(loc) || !callee.carries(target, loc)) continue;
+                for (Var formal : entry.getValue()) {
+                    Var actual = AccessPaths.actual(callee.owner, site, formal);
+                    boolean forwarded = actual != null
+                            && caller.paths.cells.containsKey(new AccessPaths.Path(actual, loc.field()));
+                    if (forwarded || !caller.needed.containsKey(loc))
+                        changed |= callee.paths.add(callee, new AccessPaths.Path(formal, loc.field()));
+                }
+            }
+            return changed;
+        }
+    }
+
     static Map<Instance, HeapPlan> select(Collection<Instance> owners, boolean inter, boolean enabled) {
         Map<Instance, HeapPlan> plans = new LinkedHashMap<>();
         for (Instance owner : owners) plans.put(owner, new HeapPlan(owner, inter, enabled));
         Map<Instance, List<Target>> incoming = new HashMap<>();
-        for (Instance caller : owners) for (var call : caller.calls.values())
-            for (var edge : call.targets())
-                incoming.computeIfAbsent(edge.owner(), ignored -> new ArrayList<>()).add(edge);
-        incoming.forEach((owner, edges) -> plans.get(owner).selectGroups(edges));
+        List<CallEdge> edges = new ArrayList<>();
+        for (var caller : plans.values()) {
+            caller.owner.calls.forEach((site, call) -> {
+                for (var target : call.targets()) {
+                    incoming.computeIfAbsent(target.owner(), ignored -> new ArrayList<>()).add(target);
+                    edges.add(new CallEdge(caller, site, target, plans.get(target.owner())));
+                }
+            });
+        }
+        incoming.forEach((owner, targets) -> plans.get(owner).selectGroups(targets));
         // A live field store can make its RHS (including other loads) live.
         Map<JField, Set<HeapLoc>> observed = new LinkedHashMap<>();
         boolean changed;
@@ -239,34 +313,15 @@ final class HeapPlan {
                     p.writes.addAll(initialized.getOrDefault(n, Set.of()));
             }
         }
-        // Bring input dependencies and write effects up to callers. Push demand
-        // for outputs down only through a callee that may actually modify them.
-        // This includes objects allocated by a factory and returned via a field.
+        // Adding a new origin is a change even if the set of heap locations is unchanged.
         do {
             changed = false;
-            for (var caller : plans.values()) {
-                for (var call : caller.owner.calls.values()) {
-                    for (var edge : call.targets()) {
-                        var callee = plans.get(edge.owner());
-                        if (callee == caller) continue;
-                        for (var loc : callee.writes)
-                            if (callee.carries(edge, loc)) changed |= caller.writes.add(loc);
-                        for (var loc : callee.needed) {
-                            if (edge.input(loc) && callee.carries(edge, loc))
-                                changed |= caller.needed.add(loc);
-                        }
-                        for (var loc : caller.needed) {
-                            if (callee.writes.contains(loc) && callee.carries(edge, loc))
-                                changed |= callee.needed.add(loc);
-                        }
-                    }
-                }
-            }
+            for (var edge : edges) changed |= edge.propagate();
         } while (changed);
         for (var p : plans.values()) {
             int id = p.owner.cfg.getIR().getVars().size();
             Map<AccessPaths.Path, Var> shared = new HashMap<>();
-            for (HeapLoc loc : p.needed) {
+            for (HeapLoc loc : p.needed.keySet()) {
                 JField f = loc.field();
                 Var base = p.sharedBase.get(loc);
                 var key = base == null ? null : new AccessPaths.Path(base, f);
@@ -280,8 +335,13 @@ final class HeapPlan {
             }
             p.dependencies.clear();
             p.stores.clear();
-            p.needed.clear();
         }
+        // Wait for final demands and heap variable IDs before adding paths.
+        do {
+            changed = false;
+            for (var edge : edges) changed |= edge.forwardPaths();
+        } while (changed);
+        for (var p : plans.values()) p.needed.clear();
         return plans;
     }
 
