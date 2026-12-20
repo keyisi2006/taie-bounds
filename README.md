@@ -297,10 +297,11 @@ make pointer-demo
 - [CallBinding](src/main/java/bounds/CallBinding.java) 在入参和出参之间按对应坐标投影约束，为被改写的形参和共享字段保留入口快照，返回时在临时矩阵中做闭包并投影掉旧值。
 - [Dimensions](src/main/java/bounds/Dimensions.java) 结合常数乘法、紧邻比较的除法和自然循环步长选择倍数维度，并在实参/形参、返回值、访问路径和共享堆位置间传播所需系数。
 - [Liveness](src/main/java/bounds/Liveness.java) 在候选维度确定后，沿 CFG 反向求解活跃变量。普通局部变量保留到最后一次使用，紧跟除法的分支额外使用被除数。访问路径还要与沿 CFG 正向计算的可用范围取交，只在可能已有信息且后续仍有需求的程序点保留。只有至少一条入边能从调用者的访问路径或堆位置传入约束时，才把形参对应的路径标记为入口可用。没有来源时，首次读取或强写建立的新路径按需加入语句执行布局。访问路径的倍数维度与原路径同时生效和退出。数值形参、选中的堆字段、入口快照以及其余带倍数的变量和它们的所有倍数在上下文内常驻。例如 `i = 2 * t` 后仍保留 `t` 与 `2t`，在排除溢出的前提下可证明 `i == 3` 不可达。
+- 普通 CFG 中按 DFS 逆后序识别回边，包括不可归约循环中指向较早节点的边和自环。只有目标支配源节点的自然循环参与步长推断。仅通过异常处理器到达的区域不在正常入口的逆后序中，这些区域按 IR 序号不递增的边加宽。
 - [Layout](src/main/java/bounds/Layout.java) 给每个程序点的活跃维度分配紧凑的行列编号。执行语句时临时加入写入目标，完成分支约束和闭包后，抽取后继所需的正负节点子矩阵。所有到达同一位置的路径共享布局，循环加宽保留独立的原始矩阵。投影会改变可参与加宽的约束，个别程序的精度可能变化。
 - [Octagon](src/main/java/bounds/Octagon.java) 以正负节点差分约束矩阵维护变量及其整数倍，执行最短路、整数紧闭包，并按有符号系数最大公约数归一化方向做至多两轮比例传播。m 个正维度对应 2m 个节点，单矩阵空间 O(m²)，单次完整闭包 O(m³)。
 - [Transfer](src/main/java/bounds/Transfer.java) 处理赋值、算术、数组长度、字段读写、引用复制、分支和 `switch`。对无法排除 32 位 `int` 溢出的算术指令保守遗忘目标及其倍数关系；Java 除法按向零截断处理。排除溢出后，加减法还会保留结果与两个操作数的关系。例如 `x = a - b` 时，`x - a` 的界来自 `-b`，`x + b` 的界来自 `a`。原地更新使用赋值前的约束。
-- [BoundsSolver](src/main/java/bounds/BoundsSolver.java) 以 `(方法, 调用串, 语句)` 为工作队列节点，在循环头与递归边界采用延迟加宽，收敛后正逆序各做一次下降迭代。对于 `if (valid(a, i))` 这类紧跟调用的分支，在合并不同返回路径前分别检验条件。
+- [BoundsSolver](src/main/java/bounds/BoundsSolver.java) 以 `(方法, 调用串, 语句)` 为工作队列节点，普通 CFG 只在回边上传播的状态使循环头增长时计数，第一次增长用 join，之后才加宽。其他入边用 join，同时将新输入合并到已有的原始加宽矩阵中，保留已经放宽到无穷的界。这样，外层循环进入下一行时，内层循环仍能保留行号范围。递归边界和异常处理器继续独立延迟加宽。收敛后正逆序各做一次下降迭代。对于 `if (valid(a, i))` 这类紧跟调用的分支，在合并不同返回路径前分别检验条件。
 
 #### 比例传播示例
 
@@ -405,6 +406,8 @@ if (x >= 0 && x <= a.length / 2) {
 在 64 个调用者的压力测试中，`K=0` 的直接调用和 `K=1` 经由 `relay` 的间接调用都会合并到一个 `use(IntQueue q)` 上下文。两种情况下，`q.data[q.tail]` 的分析都从触及 48 维上限的 `UNKNOWN` 改进为 4 维的 `SAFE`。若在直接调用组加入一个可能传入零长度队列的混合调用点，共享条件失效，该访问保留 `UNKNOWN`，其他调用者的直接访问仍可证明安全。
 
 [DemandRegression.java](tests/DemandRegression.java) 在 `K=0..3` 下检查 [DemandCases.java](examples/DemandCases.java)。在 `K=0` 时，`left` 和 `right` 各传入一个不同的对象，`relay` 合并两条调用边。测试同时检查 `left` 不保留另一个对象的字段，以及 `read` 仍能证明 `p.i == 0`。另有两个 JVM 越界反例，覆盖递归时交换形参和经间接引用写入后抛出异常。
+
+[LoopRegression.java](tests/LoopRegression.java) 在关闭 SMT 的 full、octagon 和逐方法配置下检查 [LoopCases.java](examples/LoopCases.java)，覆盖嵌套循环、多条回边和异常处理器中的循环。另用 JVM 验证两个越界输入，分别对应后续外层迭代才越界和内层直接改写外层计数器。
 
 [ReturnRegression.java](tests/ReturnRegression.java) 在 `K=0..3` 下关闭 SMT，检查 [ReturnCases.java](examples/ReturnCases.java) 的 26 个访问点。测试覆盖数组复制、只读字段、跨两层转发、递归、类型转换和异常处理。另在 JVM 上触发 5 个真实越界，检查形参重绑、调用结果覆盖原引用、别名写入、调用后覆盖字段和抛异常前的写入。可空引用在合流时仍可能丢失条件性的等长关系。
 

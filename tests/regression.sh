@@ -19,6 +19,11 @@ report() {
         -a "bounds=$options;smt:false" --output "build/reports/$name.tsv" > "build/reports/$name.log"
     grep '^bounds ' "build/reports/$name.log"
 }
+report loops-full LoopCases 'mode:full'
+report loops-octagon LoopCases 'mode:octagon'
+report loops-intra LoopCases 'inter:false'
+java -ea -cp "build/examples:build/checks:$jar" LoopRegression build/reports
+
 report source-map 'SourceCases,SourceCases$Nested' 'entry:all'
 java -ea -cp "build/examples:build/checks:$jar" bounds.SourceRegression build/reports
 report java-cases 'JavaCases,JavaCases$Color,JavaCases$1,JavaCases$Other' 'entry:all'

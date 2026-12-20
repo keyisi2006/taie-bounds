@@ -21,6 +21,11 @@ final class BoundsSolver {
     record Detail(Result result, String context) {}
     record Report(List<Result> results, List<Detail> details) {}
 
+    private static final int JOIN_ONLY = -1;
+    private static final int LOOP_DELAY = 1;
+    private static final int RECURSION_DELAY = 3;
+    private static final int HANDLER_DELAY = 3;
+
     // Only control-flow metadata is shared. Each context owns a numeric space.
     private static final class Body {
         final CFG<Stmt> cfg;
@@ -28,12 +33,13 @@ final class BoundsSolver {
         final Map<Stmt, Stmt> branchAt = new HashMap<>();
         final Map<Stmt, Stmt> callBefore = new HashMap<>();
         final List<Frame> frames = new ArrayList<>();
-        final boolean recursive;
+        final int recursionDelay;
 
         Body(CFG<Stmt> cfg, CallGraph graph) {
             this.cfg = cfg;
             var ir = cfg.getIR();
-            recursive = graph != null && graph.recursive.contains(ir.getMethod());
+            recursionDelay = graph != null && graph.recursive.contains(ir.getMethod())
+                    ? RECURSION_DELAY : JOIN_ONLY;
             ir.getExceptionEntries().forEach(e -> handlers.add(e.handler()));
             if (graph != null) {
                 for (Stmt s : ir) {
@@ -61,7 +67,12 @@ final class BoundsSolver {
         boolean update(Octagon incoming, int delay) {
             Octagon next = fact == null ? incoming : fact.join(incoming);
             if (next == fact) return false;
-            if (fact != null && ++increases > delay) {
+            if (delay == JOIN_ONLY) {
+                // An outer iteration can change the entry of an inner loop.
+                // Accept it without spending the back-edge delay. Keep raw
+                // above fact, preserving every bound already sent to infinity.
+                if (raw != null) raw = raw.join(incoming);
+            } else if (fact != null && ++increases > delay) {
                 raw = (raw == null ? fact : raw).widen(next);
                 next = raw.copy().close();
             }
@@ -185,7 +196,7 @@ final class BoundsSolver {
         for (var owner : spaces.keySet()) {
             if (!owner.root) continue;
             Frame f = frame(owner);
-            offer(f, f.body.cfg.getEntry(), f.initial());
+            offer(f, f.body.cfg.getEntry(), f.initial(), JOIN_ONLY);
         }
         while (!queue.isEmpty()) {
             Point p = queue.remove();
@@ -197,7 +208,7 @@ final class BoundsSolver {
                 for (Link link : links) {
                     Frame target = link.target;
                     offer(target, target.body.cfg.getEntry(),
-                            link.binding.arguments(f.at(call), target.initial()));
+                            link.binding.arguments(f.at(call), target.initial()), target.body.recursionDelay);
                 }
             }
             propagateFailures(f, p.stmt);
@@ -208,10 +219,10 @@ final class BoundsSolver {
                 if (next == null) continue;
                 if (graph != null && e.target() instanceof Return) {
                     Slot exit = f.exits.computeIfAbsent(e, ignored -> new Slot());
-                    if (exit.update(next, f.body.recursive ? 3 : Integer.MAX_VALUE))
+                    if (exit.update(next, f.body.recursionDelay))
                         for (Link link : f.callers) enqueue(link.site);
                 } else {
-                    offer(f, e.target(), next);
+                    offer(f, e.target(), next, f.dims.backEdges.contains(e) ? LOOP_DELAY : JOIN_ONLY);
                 }
             }
         }
@@ -232,12 +243,9 @@ final class BoundsSolver {
         if (queued.add(p)) queue.add(p);
     }
 
-    private void offer(Frame f, Stmt s, Octagon incoming) {
+    private void offer(Frame f, Stmt s, Octagon incoming, int delay) {
         if (incoming == null) return;
         Slot slot = f.in.computeIfAbsent(s, ignored -> new Slot());
-        boolean entry = s == f.body.cfg.getEntry();
-        int delay = f.dims.headers.contains(s) ? 1
-                : entry && f.body.recursive || f.body.handlers.contains(s) ? 3 : Integer.MAX_VALUE;
         if (!slot.update(incoming, delay)) return;
         enqueue(new Point(f, s));
     }
@@ -264,14 +272,14 @@ final class BoundsSolver {
         if (state == null) return;
         var route = f.instance.exceptions.route(site, kind);
         for (Catch handler : route.handlers())
-            offer(f, handler, state.relayout(f.live.input(handler)));
+            offer(f, handler, state.relayout(f.live.input(handler)), HANDLER_DELAY);
         if (!route.escapes()) return;
         Slot slot = f.failures.computeIfAbsent(kind, ignored -> {
             long n = 2L * f.live.abruptExit.size();
             if ((cells += n * n) > 24_000_000L) throw new Budget("matrix-budget");
             return new Slot();
         });
-        if (slot.update(state.relayout(f.live.abruptExit), f.body.recursive ? 3 : Integer.MAX_VALUE))
+        if (slot.update(state.relayout(f.live.abruptExit), f.body.recursionDelay))
             for (Link link : f.callers) enqueue(link.site);
     }
 

@@ -1,6 +1,7 @@
 package bounds;
 
 import pascal.taie.analysis.graph.cfg.CFG;
+import pascal.taie.analysis.graph.cfg.CFGEdge;
 import pascal.taie.ir.IR;
 import pascal.taie.ir.exp.*;
 import pascal.taie.ir.stmt.*;
@@ -25,7 +26,7 @@ final class Dimensions {
     final Map<Var, Var> snapshots = new LinkedHashMap<>();
     final HeapPlan heap;
     final Map<If, Division> divisions = new HashMap<>();
-    final Set<Stmt> headers = new HashSet<>();
+    final Set<CFGEdge<Stmt>> backEdges = new HashSet<>();
     private final Map<Dim, Integer> indices = new HashMap<>();
 
     static boolean integer(Var v) {
@@ -119,16 +120,24 @@ final class Dimensions {
 
     private void findLoops(CFG<Stmt> cfg, Set<Dim> extra) {
         var dom = new Dominators<>(cfg);
-        Set<Stmt> reachable = new HashSet<>();
-        for (Stmt s : dom.getReversePostOrder()) reachable.add(s);
+        Map<Stmt, Integer> order = new HashMap<>();
+        for (Stmt s : dom.getReversePostOrder()) order.put(s, order.size());
         for (Stmt tail : cfg) {
             if (tail == cfg.getEntry()) continue;
-            for (Stmt head : cfg.getSuccsOf(tail)) {
+            for (var edge : cfg.getOutEdgesOf(tail)) {
+                Stmt head = edge.target();
                 if (head == cfg.getExit()) continue;
-                // Also cut backward edges of irreducible cycles and handler-only regions.
-                if (head.getIndex() <= tail.getIndex()) headers.add(head);
-                if (!reachable.contains(head) || !reachable.contains(tail) || !dom.dominates(head, tail)) continue;
-                headers.add(head);
+                // Normal CFG traversal misses regions entered only via catch.
+                // A non-increasing IR index still cuts every cycle there.
+                if (!order.containsKey(tail)) {
+                    if (head.getIndex() <= tail.getIndex()) backEdges.add(edge);
+                    continue;
+                }
+                // A retreating edge in reverse postorder cuts even irreducible
+                // cycles. Only natural loops qualify for stride inference.
+                if (order.get(head) > order.get(tail)) continue;
+                backEdges.add(edge);
+                if (!dom.dominates(head, tail)) continue;
                 if (mode != Mode.SCALES && mode != Mode.FULL) continue;
                 Set<Stmt> loop = new LinkedHashSet<>();
                 loop.add(head);
@@ -136,7 +145,7 @@ final class Dimensions {
                 todo.add(tail);
                 while (!todo.isEmpty()) {
                     Stmt s = todo.removeFirst();
-                    if (reachable.contains(s) && loop.add(s)) todo.addAll(cfg.getPredsOf(s));
+                    if (order.containsKey(s) && loop.add(s)) todo.addAll(cfg.getPredsOf(s));
                 }
                 // These are candidates only. The solver still interprets every edge.
                 List<Dim> steps = new ArrayList<>();

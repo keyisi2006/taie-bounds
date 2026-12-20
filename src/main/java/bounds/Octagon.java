@@ -411,7 +411,7 @@ final class Octagon {
         return result == null ? this : result;
     }
 
-    Octagon widen(Octagon next) {
+      Octagon widen(Octagon next) {
         checkLayout(next);
         Octagon raw = copy();
         raw.opaqueWrites |= next.opaqueWrites;
