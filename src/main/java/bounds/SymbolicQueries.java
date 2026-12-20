@@ -39,28 +39,31 @@ final class SymbolicQueries {
         prover.push(v.bool.and(state.pathCondition, v.bool.not(ok)));
         try {
             if (prover.isUnsat()) return null;
-            // First solve the unrestricted query. Only then try to shorten
-            // a long counterexample. Failure here leaves the first model valid.
+            // Shorten only real inputs, in argument order. Internal buffers
+            // and a necessarily large argument must not block other choices.
+            ModelInput best;
             try (var model = prover.getModel()) {
-                boolean large = state.heap.values().stream().anyMatch(a -> signed(model, a.length()) > 16);
-                if (large) {
-                    var shortArrays = v.bool.makeTrue();
-                    for (var array : state.heap.values()) {
-                        shortArrays = v.bool.and(shortArrays, v.ints.lessOrEquals(array.length(), v.bv(16), true));
-                    }
-                    prover.push(shortArrays);
-                    try {
-                        if (!prover.isUnsat()) {
-                            try (var small = prover.getModel()) {
-                                return witness(state, small, index, length);
-                            }
-                        }
-                    } finally {
-                        prover.pop();
-                    }
-                }
-                return witness(state, model, index, length);
+                best = witness(state, model, index, length);
+                if (state.original.values().stream().noneMatch(a -> signed(model, a.length()) > 16))
+                    return best;
             }
+            var shortInputs = v.bool.makeTrue();
+            for (var array : state.original.values()) {
+                var limit = v.ints.lessOrEquals(array.length(), v.bv(16), true);
+                var trial = v.bool.and(shortInputs, limit);
+                prover.push(trial);
+                try {
+                    if (!prover.isUnsat()) {
+                        shortInputs = trial;
+                        try (var small = prover.getModel()) {
+                            best = witness(state, small, index, length);
+                        }
+                    }
+                } finally {
+                    prover.pop();
+                }
+            }
+            return best;
         } finally {
             prover.pop();
         }

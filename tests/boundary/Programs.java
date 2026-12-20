@@ -112,3 +112,33 @@ class Dynamic {
         a[f.pos()] = 1;
     }
 }
+
+// Only the reader can throw here. Both target orders must recover p.index
+// on the exceptional return, even when the receiver has no precise heap cell.
+class Position { int index; }
+interface Action { void run(Position p); }
+class Reader implements Action {
+    public void run(Position p) { if (p.index == 0) throw null; }
+}
+class Writer implements Action {
+    public void run(Position p) { p.index = 5; }
+}
+class Order {
+    static native Position get();
+    static void readFirst(boolean b) {
+        Position p = get();
+        Action action = b ? new Reader() : new Writer();
+        p.index = 0;
+        int[] a = new int[1];
+        try { action.run(p); }
+        catch (NullPointerException e) { a[p.index] = 1; }
+    }
+    static void writeFirst(boolean b) {
+        Position p = get();
+        Action action = b ? new Writer() : new Reader();
+        p.index = 0;
+        int[] a = new int[1];
+        try { action.run(p); }
+        catch (NullPointerException e) { a[p.index] = 1; }
+    }
+}

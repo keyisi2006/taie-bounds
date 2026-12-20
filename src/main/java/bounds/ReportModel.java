@@ -270,19 +270,45 @@ final class ReportModel {
         if (note == null || note.isEmpty() || note.equals("-")) {
             return "抽象解释未证明安全（未启用 Stage 3 SMT 精化）";
         }
-        if (note.contains("smt-sat")) return "Stage 3 符号执行求得具体越界输入模型";
-        if (note.contains("smt-unsat")) return "Stage 3 有界路径完整枚举，全部越界查询均为 UNSAT";
-        if (note.contains("smt-object-input")) return "入口包含外部对象/接口参数，无法枚举所有外部实现与任意堆状态";
-        if (note.contains("smt-opaque-call")) return "执行路径经过 native 或未建模的外部方法调用";
-        if (note.contains("smt-no-path")) return "完备枚举未到达越界检查（通常先触发空指针等前置异常）";
-        if (note.contains("smt-loop-limit")) return "超过单次调用循环回边展开上限，为保证可靠性保持 UNKNOWN";
-        if (note.contains("smt-depth-limit")) return "超过符号调用栈深度上限，为保证可靠性保持 UNKNOWN";
-        if (note.contains("smt-step-limit")) return "超过单目标符号执行步数预算，保持 UNKNOWN";
-        if (note.contains("smt-timeout")) return "Z3 SMT 求解超时，保持 UNKNOWN";
-        if (note.contains("smt-class-initializer")) return "涉及隐式类初始化顺序，仅用于构造反例而不作通用安全证明";
-        if (note.contains("smt-static-input")) return "读取了未初始化的可变静态字段，外部入口可能观察到先前写入";
-        if (note.contains("smt-verify-mismatch")) return "隔离 JVM 重放未能复现目标越界异常，已自动降级为 UNKNOWN";
-        if (note.contains("smt-unavailable")) return "未加载到 JavaSMT / Z3 原生库";
+        int marker = note.indexOf("smt-");
+        if (marker >= 0) {
+            int end = note.indexOf('+', marker);
+            String reason = note.substring(marker + 4, end < 0 ? note.length() : end);
+            return switch (reason) {
+                case "sat" -> "Stage 3 符号执行求得具体越界输入模型";
+                case "unsat" -> "Stage 3 有界路径完整枚举，全部越界查询均为 UNSAT";
+                case "object-input" -> "入口对象或构造器接收者可能有未枚举的子类或堆状态";
+                case "opaque-call" -> "执行路径经过 native 或未建模的外部方法调用";
+                case "no-path" -> "完备枚举未到达越界检查（通常先触发空指针等前置异常）";
+                case "loop-limit" -> "超过单次调用循环回边展开上限，为保证可靠性保持 UNKNOWN";
+                case "depth-limit" -> "超过符号调用栈深度上限，为保证可靠性保持 UNKNOWN";
+                case "step-limit" -> "超过单目标符号执行步数预算，保持 UNKNOWN";
+                case "timeout" -> "Z3 SMT 求解超时，保持 UNKNOWN";
+                case "class-initializer" -> "涉及隐式类初始化顺序，仅用于构造反例而不作通用安全证明";
+                case "static-input" -> "读取了未初始化的可变静态字段，外部入口可能观察到先前写入";
+                case "verify-mismatch" -> "隔离 JVM 重放未能复现目标越界异常，已自动降级为 UNKNOWN";
+                case "unavailable" -> "未加载到 JavaSMT / Z3 原生库";
+                case "oom-handler" -> "程序可能捕获内存分配失败，符号执行未枚举资源耗尽路径";
+                case "dynamic-call" -> "无法解析 invokedynamic 动态调用目标";
+                case "interface-initializer" -> "父接口可能包含未建模的初始化副作用";
+                case "library-initializer" -> "外部类的初始化逻辑不可用";
+                case "initializer-exception" -> "类初始化异常的传播未完整建模";
+                case "missing-class", "field" -> "类层次或字段信息不完整，无法可靠解析";
+                case "multi-array" -> "不支持同时分配多个维度的数组";
+                case "reference-array-input" -> "无法枚举输入引用数组的运行时类型和元素";
+                case "reference-array-load" -> "无法解析外部引用数组中的元素";
+                case "missing-array" -> "缺少符号数组的内容或长度";
+                case "input-limit" -> "参数别名和构造方式超过枚举上限";
+                case "abstract-entry", "parameter" -> "无法构造完整的入口参数或接收者";
+                case "numeric-type", "conversion" -> "数值类型或转换超出 32 位整数模型";
+                case "literal", "binary", "comparison", "expression", "statement" -> "存在未支持的 IR 操作 (" + reason + ")";
+                case "call-context", "continuation", "return" -> "缺少可用的调用上下文、后继或返回值";
+                case "expected-int", "expected-reference", "undefined-variable" -> "符号值缺失或类型与指令不匹配";
+                case "interrupted" -> "符号求解被中断";
+                case "solver-error" -> "求解器未能完成查询";
+                default -> "符号执行未完成 (" + reason + ")";
+            };
+        }
         if (note.contains("dimension-cap")) return "达到单上下文 Octagon 最大维度上限 (48)";
         if (note.contains("intra-fallback")) return "过程间预算超限，已保守回退单方法分析 (" + note + ")";
         if (note.equals("no-context")) return "所属方法没有分析上下文，请检查入口和回调是否完整";
@@ -388,6 +414,12 @@ final class ReportModel {
 
         ReproBuilder(Set<String> aliased) { this.aliased = aliased; }
 
+        private static String allocateArray(String element, int length) {
+            int brackets = element.indexOf('[');
+            if (brackets < 0) return "new " + element + "[" + length + "]";
+            return "new " + element.substring(0, brackets) + "[" + length + "]" + element.substring(brackets);
+        }
+
         String render(JsonNode node, String expectedType, String path, boolean forceVar) {
             if (node == null || node.isNull()) return "null";
             if (node.isIntegralNumber() || node.isBoolean()) {
@@ -408,11 +440,13 @@ final class ReportModel {
                 }
                 String expr;
                 if (allDefault) {
-                    expr = "new " + simpleElem + "[" + len + "]";
+                    expr = allocateArray(simpleElem, len);
                 } else {
                     List<String> elems = new ArrayList<>(len);
                     for (int i = 0; i < len; i++) {
-                        elems.add(formatScalar(node.get(i), elemType, true));
+                        elems.add(elemType.endsWith("[]")
+                                ? render(node.get(i), elemType, path + "[" + i + "]", false)
+                                : formatScalar(node.get(i), elemType, true));
                     }
                     expr = "new " + simpleElem + "[]{" + String.join(", ", elems) + "}";
                 }
@@ -426,7 +460,8 @@ final class ReportModel {
             if (node.isObject()) {
                 if (node.has("alias")) {
                     String target = node.get("alias").asText();
-                    return vars.getOrDefault(target, target);
+                    if (!vars.containsKey(target)) throw new IllegalArgumentException("Unknown alias " + target);
+                    return vars.get(target);
                 }
                 if (node.has("length")) {
                     String elemType = expectedType.endsWith("[]")
@@ -436,7 +471,7 @@ final class ReportModel {
                     String var = allocVar(path);
                     String comment = len > WitnessReplay.MAX_ARRAY_LENGTH
                             ? " // ~" + ((long) len * 4 / (1024 * 1024)) + " MiB" : "";
-                    lines.add(simpleElem + "[] " + var + " = new " + simpleElem + "[" + len + "];" + comment);
+                    lines.add(simpleElem + "[] " + var + " = " + allocateArray(simpleElem, len) + ";" + comment);
                     JsonNode elements = node.get("elements");
                     if (elements != null && elements.isObject()) {
                         var it = elements.fields();
@@ -507,7 +542,7 @@ final class ReportModel {
                             && p.getFileName().toString().endsWith(".java"))
                             .sorted().toList();
                     for (Path file : files) {
-                        index.register(cwd, file);
+                        index.register(cwd, dir.toAbsolutePath().normalize(), file);
                     }
                 } catch (IOException ignored) {
                 }
@@ -515,12 +550,17 @@ final class ReportModel {
             return index;
         }
 
-        private void register(Path cwd, Path file) {
+        private void register(Path cwd, Path root, Path file) {
             try {
                 List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
                 Path abs = file.toAbsolutePath().normalize();
-                String display = abs.startsWith(cwd) ? cwd.relativize(abs).toString().replace('\\', '/')
-                        : file.getFileName().toString();
+                Path baseDir = abs.startsWith(cwd) ? cwd : root;
+                String relative = baseDir.relativize(abs).toString().replace('\\', '/');
+                String display = relative;
+                for (int n = 2; byPath.containsKey(display); n++) {
+                    if (byPath.get(display).path().equals(abs)) return;
+                    display = "source-" + n + "/" + relative;
+                }
                 var sf = new SourceFile(display, abs, lines);
                 byPath.putIfAbsent(display, sf);
 

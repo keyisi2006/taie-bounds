@@ -160,7 +160,8 @@ final class JavaAccessMap {
         @Override public Void scan(Tree t, List<Site> out) {
             Tree previous = statement;
             if (t instanceof ExpressionStatementTree || t instanceof ReturnTree
-                    || t instanceof VariableTree || t instanceof ThrowTree || t instanceof YieldTree)
+                    || t instanceof VariableTree || t instanceof ThrowTree || t instanceof YieldTree
+                    || t instanceof IfTree || t instanceof WhileLoopTree || t instanceof ForLoopTree)
                 statement = t;
             Void result = super.scan(t, out);
             statement = previous;
@@ -196,7 +197,12 @@ final class JavaAccessMap {
             // A store can inherit the last RHS line even when its LHS is above it.
             int through = (int) lines.getLineNumber(positions.getEndPosition(unit, operation) - 1);
             int from = statement == null ? first : (int) lines.getLineNumber(positions.getStartPosition(unit, statement));
-            int to = statement == null ? through : (int) lines.getLineNumber(positions.getEndPosition(unit, statement) - 1);
+            // A condition may inherit the header line, never a line in the loop body.
+            Tree endTree = statement;
+            if (statement instanceof IfTree t) endTree = t.getCondition();
+            if (statement instanceof WhileLoopTree t) endTree = t.getCondition();
+            if (statement instanceof ForLoopTree t) endTree = t.getCondition();
+            int to = endTree == null ? through : (int) lines.getLineNumber(positions.getEndPosition(unit, endTree) - 1);
             out.add(new Site(span, through, from, to, kind, identifier(a.getExpression()), identifier(a.getIndex())));
         }
 

@@ -83,7 +83,7 @@ final class SymbolicState {
     final List<Read> reads = new ArrayList<>();
     // Preserve the initial expressions independently of later stores/rebindings.
     final List<Value> inputs = new ArrayList<>();
-    final Map<Ref, ArrayObject> original = new HashMap<>();
+    final Map<Ref, ArrayObject> original = new LinkedHashMap<>();
     final List<Construction> constructions = new ArrayList<>();
     BooleanFormula pathCondition;
 

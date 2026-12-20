@@ -159,17 +159,18 @@ final class PointerAnalysis {
                 continue;
             }
             Var base = ExceptionFlow.dereferenced(s);
-            if (base != null && input.read(base).nullable()) {
-                if (owner.exceptions.needed())
+            if (base != null) {
+                if (input.read(base).nullable() && owner.exceptions.needed())
                     raise(node, input.assumeNull(base, true), Kind.known("NullPointerException"), Refs.NON_NULL, true);
                 input = input.assumeNull(base, false);
                 if (input == null) {
                     owner.nullReceivers.add(s);
                     continue;
                 }
+                // Revisit a null or temporarily empty receiver once a merged
+                // exit supplies an object visible to this caller.
+                owner.nullReceivers.remove(s);
             }
-            // A later predecessor may make an initially null receiver non-null.
-            if (base != null) owner.nullReceivers.remove(s);
             boolean safeCast = s instanceof Cast cast
                     && (input.read(cast.getRValue().getValue()).onlyNull() || model.safeCloneCast(cast));
             if (owner.exceptions.needed() && !safeCast) {

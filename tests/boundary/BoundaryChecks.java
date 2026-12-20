@@ -4,6 +4,7 @@ import java.nio.file.*;
 import java.util.*;
 import org.objectweb.asm.*;
 import static org.objectweb.asm.Opcodes.*;
+import static bounds.ReportModel.*;
 
 /** Small bytecode and report checks for behavior that is hard to express with javac. */
 public class BoundaryChecks {
@@ -44,14 +45,14 @@ public class BoundaryChecks {
     private static void results(Path dir, String run) throws Exception {
         var remaining = new HashSet<>(List.of("OpenBase", "CopyBox", "initInterface", "Early",
                 "handlerInCaller", "cloneFailure", "objectFailure", "inherited", "initMissing",
-                "catchMissing", "lambda", "fill"));
+                "catchMissing", "lambda", "fill", "readFirst", "writeFirst"));
         var lines = Files.readAllLines(dir.resolve(run + ".tsv"));
         for (String line : lines.subList(1, lines.size())) {
             String[] row = line.split("\t");
             String sig = row[0];
             String name = sig.substring(sig.lastIndexOf(' ', sig.indexOf('(')) + 1, sig.indexOf('('));
             if (name.equals("$values")) continue;
-            if (name.equals("fill")) {
+            if (name.equals("fill") || name.equals("readFirst") || name.equals("writeFirst")) {
                 check(row[6].equals("SAFE") && row[10].equals("-"), line);
                 check(remaining.remove(name), line);
                 continue;
@@ -89,6 +90,57 @@ public class BoundaryChecks {
         for (int i = 2; i < 4; i++) check(outcomes.get(i).label().equals("SKIPPED:no-line-info"), outcomes);
     }
 
+    private static void reports(Path dir) throws Exception {
+        var method = MethodSig.parse("<A: void f(int[][])>");
+        for (String input : List.of("{\"args\":[[null,null]]}", "{\"args\":[{\"length\":2,\"elements\":{}}]}")) {
+            String repro = formatRepro(method, input);
+            check(repro.contains("new int[2][]"), repro);
+        }
+        String reason = explainNote("dimension-cap+smt-multi-array");
+        check(reason.contains("多个维度") && !reason.contains("48"), reason);
+
+        Path a = Files.createDirectory(dir.resolve("first")), b = Files.createDirectory(dir.resolve("second"));
+        Files.writeString(a.resolve("Shared.java"), """
+                package a;
+                class Shared {
+                    void run(int[] a, int i) {
+                        if (
+                            a[i] > 0) return;
+                        while (
+                            a[i] > 0) i++;
+                        for (;
+                            a[i] > 0; i++) {}
+                    }
+                }
+                enum Color { ONE(new int[]{1}[0]); Color(int n) {} }
+                """);
+        Files.writeString(b.resolve("Shared.java"), "package b;\nclass Shared {}");
+        var sources = SourceIndex.scan(List.of(a, b));
+        for (String name : List.of("a.Shared", "b.Shared")) {
+            var file = sources.find(name);
+            check(sources.byDisplayPath(file.displayPath()) == file, file);
+        }
+        var file = sources.find("a.Shared");
+        var map = JavaAccessMap.parse(file);
+        // Simulate a line table pointing to the header, not the subexpression.
+        var reads = new ArrayList<Finding>();
+        for (int line : List.of(4, 6, 8, 12)) {
+            var sig = MethodSig.parse(line == 12 ? "<a.Color: void <clinit>()>" : "<a.Shared: void run(int[],int)>");
+            var f = new Finding("test", sig, line, line, "read", "a", "i", "UNKNOWN", "-", "-", 0, "-",
+                    "", "", file.displayPath(), Span.lineOnly(line), List.of(), List.of());
+            if (line == 12) {
+                check(map.locate(sig, new ArrayList<>(List.of(f))).containsKey(line), f);
+            } else reads.add(f);
+        }
+        var spans = map.locate(reads.get(0).method(), reads);
+        for (var f : reads) check(spans.containsKey(f.stmt()) && spans.get(f.stmt()).line() == f.irLine() + 1, f);
+        var state = new PointsTo.State();
+        var other = PointsTo.Refs.of(new PointsTo.Obj(null, null, 3));
+        var filtered = state.visible(other);
+        check(filtered.equals(PointsTo.Refs.BOTTOM) && filtered.join(other).equals(other), filtered);
+        check(state.visible(other.join(PointsTo.Refs.NULL)).onlyNull(), other);
+    }
+
     public static void main(String[] args) throws Exception {
         Path dir = Path.of(args[1]);
         if (args[0].equals("generate")) {
@@ -98,6 +150,8 @@ public class BoundaryChecks {
         results(dir, "abstract");
         results(dir, "refined");
         replay(dir.resolve("replay"));
-        System.out.println("PASS: constructor inputs, initialization, missing types, lambda, OOM, switch and replay");
+        reports(dir);
+        System.out.println("PASS: report syntax, external source roots, multiline conditions, enum and visible aliases");
+        System.out.println("PASS: constructor inputs, initialization, missing types, lambda, OOM, switch, dispatch order and replay");
     }
 }

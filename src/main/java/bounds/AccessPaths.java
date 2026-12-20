@@ -153,8 +153,14 @@ final class AccessPaths {
                 }
             }
             if (s instanceof Invoke call && owner.calls.containsKey(call)) {
-                for (var edge : owner.calls.get(call).targets())
-                    bind(heap, call, plans.get(edge.owner()), edge, pointers, returns);
+                var targets = owner.calls.get(call).targets();
+                // Every projection must see the same set of possible writes,
+                // including those of targets later in the dispatch order.
+                for (var edge : targets) collectClobbers(heap, call, plans.get(edge.owner()), pointers);
+                for (var edge : targets) {
+                    var flow = FieldFlow.plan(heap, call, plans.get(edge.owner()), edge, pointers, returns);
+                    if (!flow.empty()) flows.computeIfAbsent(call, ignored -> new HashMap<>()).put(edge.owner(), flow);
+                }
             }
             if (!(s instanceof FieldStmt<?, ?> op) || op.isStatic()) continue;
             Access a = owner.accesses.get(op);
@@ -179,8 +185,7 @@ final class AccessPaths {
         }
     }
 
-    private void bind(HeapPlan heap, Invoke call, HeapPlan target, PointerAnalysis.Target edge,
-                      PointerAnalysis pointers, ReturnLiveness returns) {
+    private void collectClobbers(HeapPlan heap, Invoke call, HeapPlan target, PointerAnalysis pointers) {
         var callee = target.paths;
         for (var e : cells.entrySet()) {
             var path = e.getKey();
@@ -194,8 +199,6 @@ final class AccessPaths {
             if (callee.effects.stream().anyMatch(a::mayAlias))
                 clobbers.computeIfAbsent(call, ignored -> new HashSet<>()).add(e.getValue());
         }
-        var flow = FieldFlow.plan(heap, call, target, edge, pointers, returns);
-        if (!flow.empty()) flows.computeIfAbsent(call, ignored -> new HashMap<>()).put(target.owner, flow);
     }
 
     FieldFlow flow(Invoke call, Instance target) {

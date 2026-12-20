@@ -48,6 +48,10 @@ final class PointsTo {
     // Keep a null alternative separate from the allocation sites. A single
     // non-null site in a may-set need not identify a formal on every path.
     record Refs(Set<Obj> objects, boolean latest, boolean nullable) {
+        // A shared exit can initially contain only another caller's objects.
+        // BOTTOM has neither a null nor a non-null alternative. It is the
+        // identity for join, not an unknown receiver for dispatch.
+        static final Refs BOTTOM = new Refs(Set.of(), true, false);
         static final Refs TOP = new Refs(Set.of(Obj.UNKNOWN), false, true);
         // Arrays need no allocation-site identity here, but a freshly created
         // array cannot cause a null dereference on its next use.
@@ -147,7 +151,7 @@ final class PointsTo {
         // non-null object still has UNKNOWN in its points-to set.
         State assumeNull(Var v, boolean isNull) {
             Refs refs = read(v);
-            if (isNull ? !refs.nullable : refs.onlyNull()) return null;
+            if (isNull ? !refs.nullable : refs.objects.isEmpty()) return null;
             if (isNull ? refs.onlyNull() : !refs.nullable) return this;
             State out = copy();
             out.set(v, isNull ? Refs.NULL : new Refs(refs.objects, refs.latest, false));
@@ -202,7 +206,7 @@ final class PointsTo {
 
         Refs load(Access access) {
             if (access.locations.isEmpty()) return Refs.TOP;
-            Refs result = new Refs(Set.of(), true, false);
+            Refs result = Refs.BOTTOM;
             for (var loc : access.locations) result = result.join(read(loc));
             return result;
         }
@@ -269,6 +273,7 @@ final class PointsTo {
                 if (!allocated.get(obj.id)) {
                     var retained = new LinkedHashSet<>(value.objects);
                     retained.removeIf(o -> !allocated.get(o.id));
+                    if (retained.isEmpty()) return value.nullable ? Refs.NULL : Refs.BOTTOM;
                     return new Refs(Collections.unmodifiableSet(retained), value.latest, value.nullable);
                 }
             }

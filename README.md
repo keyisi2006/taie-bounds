@@ -331,7 +331,7 @@ if (x >= 0 && x <= a.length / 2) {
 - [SymbolicState](src/main/java/bounds/SymbolicState.java) 维护调用栈、路径约束 `pathCondition`、符号堆与字段表。与抽象解释不同，每次执行 `new` 都创建独立的运行时引用身份，可直接强更新；数组同时建模长度与元素内容（原始数组使用 SMT 数组理论 `select`/`store`，引用数组按最近一次写入索引分叉）。数组 `clone()` 为副本建立独立身份，保留复制时的长度、元素内容和元素引用。写入一个数组不会改变另一个数组的槽位。通过副本读取输入数组的元素也会记录到原始输入，供稀疏反例重放。
 - [Bitvectors](src/main/java/bounds/Bitvectors.java) 全面采用 32 位位向量（`BV32`）精确建模 JVM `int` 语义，包括二进制补码溢出回绕（如 `Integer.MAX_VALUE + 1` 与 `Integer.MIN_VALUE / -1`）、向零截断的有符号除法与取余、按低 5 位掩码的移位、位运算以及 `boolean`/`byte`/`short`/`char` 的截断与符号/零扩展。
 - [SymbolicInputs](src/main/java/bounds/SymbolicInputs.java) 为入口方法生成符号参数状态，对兼容的引用参数按等价类划分别名与 `null` 分支，对类参数尝试已知具体子类的构造器；求得 SAT 模型后将入口状态逆向序列化为 JSON，大数组仅输出长度与被读取过的元素以防内存膨胀。
-- [SymbolicQueries](src/main/java/bounds/SymbolicQueries.java) 与 [SymbolicExecutor](src/main/java/bounds/SymbolicExecutor.java) 采用广度优先搜索，按需检验路径可行性。到达目标访问点时先检查 `Φ ∧ (i < 0 ∨ i >= length)`：若 SAT，在保留无约束模型有效性的前提下尝试缩短数组长度至 ≤16 以输出紧凑反例；若未越界，则附加 `0 <= i < length` 沿正常路径继续执行，并对前置数组访问、除零、负长度分配、空指针、类型转换和异常捕获按 JVM 异常优先级建模。
+- [SymbolicQueries](src/main/java/bounds/SymbolicQueries.java) 与 [SymbolicExecutor](src/main/java/bounds/SymbolicExecutor.java) 采用广度优先搜索，按需检验路径可行性。到达目标访问点时先检查 `Φ ∧ (i < 0 ∨ i >= length)`：若 SAT，按输入顺序逐个尝试将数组长度限制为 ≤16，只保留仍可满足的限制。方法内分配的数组不参与缩短，必须很长的输入也不会阻止其他数组缩短；若未越界，则附加 `0 <= i < length` 沿正常路径继续执行，并对前置数组访问、除零、负长度分配、空指针、类型转换和异常捕获按 JVM 异常优先级建模。
 - [SmtRefinement](src/main/java/bounds/SmtRefinement.java) 严格区分**反例**与**安全证明**：
 
 | 求解情况 | 最终判定 | 说明 |
@@ -344,6 +344,8 @@ if (x >= 0 && x <= a.length / 2) {
 - [WitnessReplay](src/main/java/bounds/WitnessReplay.java) 负责隔离的 JVM 反例重放校验：启动独立的 `-Xmx512m` 子 JVM 进程，每个反例都在基于 `ClassLoader.getPlatformClassLoader()` 的全新 `URLClassLoader` 中加载目标类（确保 `InitChecks` 等静态字段与 `<clinit>` 每次均从干净状态触发），反序列化 JSON 中的接收者、数组、构造器与别名图并反射调用入口，检查抛出的 `ArrayIndexOutOfBoundsException`，按类名、方法名和字节码行号核对异常栈顶与反例记录的调用链。支持 `--verify`（`smt-verify:true`）自动运行，也支持 `./jbounds verify` 独立校验。
 
 ## 回归实验
+
+[边界回归](tests/boundaries.sh) 随 `make test` 执行。它有意从输入中移除两个依赖类，用已有的 ASM 生成仅由 `switch` 默认边回跳的循环，并检查构造器、接口与枚举初始化、分配异常、Lambda、多态目标顺序、反例重放与缩短、报告定位和 CLI 临时目录清理。已有最新 JAR 时，可单独运行 `bash tests/boundaries.sh Tai-e/build/tai-e-all-0.5.5-SNAPSHOT.jar`。
 
 运行 `make test` 时，[JavaRegression](tests/JavaRegression.java) 在关闭 SMT 的条件下检查 [JavaCases](examples/JavaCases.java) 和源码编译依赖，覆盖枚举 switch 映射表、固定长度、同名普通方法、倒序下标和整数回绕，并用 JVM 执行 10 个越界反例。下面汇总原有 5 组测试（前 4 组在 `smt:false` 下保留对抽象解释各配置的独立回归断言，第 5 组 [SmtRegression.java](tests/SmtRegression.java) 在 `smt:true;smt-verify:true` 下验证全量三阶段结果、预算截断、自动加载原生库、互补性及 67/68 个隔离 JVM 反例重放）。
 

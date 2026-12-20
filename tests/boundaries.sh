@@ -21,6 +21,12 @@ cat >"$work/ReplayCase.java" <<'EOF'
 class ReplayCase {
     static void slow() throws Exception { Thread.sleep(12000); }
     static void fast() { int[] a = new int[0]; a[0] = 1; }
+    static byte shorten(int[] large, byte[] small) {
+        if (large.length != 256 || small.length < 1) return 0;
+        int[] scratch = new int[256];
+        scratch[0] = 1;
+        return small[small.length];
+    }
 }
 EOF
 echo 'class NoLines { static void fail() { int[] a = new int[0]; a[0] = 1; } }' >"$work/NoLines.java"
@@ -40,6 +46,8 @@ check_failure() {
 }
 check_failure "$work/Broken.java"
 check_failure "$work/replay" --entry NoLines.missing
-check_failure "$work/replay" --entry NoLines.fail --verify --fail-on-unsafe --tsv "$work/fail.tsv"
+check_failure "$work/replay" --entry NoLines.fail,ReplayCase.shorten --verify --fail-on-unsafe --tsv "$work/fail.tsv"
 grep -q 'SKIPPED:no-line-info' "$work/fail.witnesses.tsv"
-echo 'PASS: CLI cleanup after compile, analysis and --fail-on-unsafe errors'
+# A mandatory 256-element argument and scratch buffer must not pin the other input.
+awk -F '\t' '/ReplayCase: byte shorten/ && $9 >= 1 && $9 <= 16 && /VERIFIED/ {ok=1} END {exit !ok}' "$work/fail.witnesses.tsv"
+echo 'PASS: compact witnesses and CLI cleanup after compile, analysis and --fail-on-unsafe errors'
