@@ -50,7 +50,11 @@ public class InterRegression extends Regression {
         expect(status, "UNREACHABLE", "afterThrow", "nonreturning", "same", "afterFailingStore");
         expect(status, "UNKNOWN", "dispatch", "mixedTargets");
         expect(status, k == 0 ? "UNKNOWN" : "SAFE", "increment", "loop");
-        expect(status, k == 3 ? "SAFE,SAFE" : "UNKNOWN,SAFE", "depth");
+        // Even with a merged half(x), 2*result <= x <= 2*result+1 survives return.
+        expect(status, "SAFE,SAFE", "depth");
+        var indices = rows(dir, name).stream().filter(r -> method(r).equals("depth"))
+                .map(r -> r[7] + "," + r[8]).toList();
+        check(indices.equals(List.of("0,-1", "5,-1")), "Wrong half results at k=" + k + ": " + indices);
         var details = rows(dir, name + ".contexts");
         var readers = details.stream().filter(r -> method(r).equals("read")).toList();
         if (k == 0) {
@@ -101,6 +105,9 @@ public class InterRegression extends Regression {
         concrete();
         verifyPruning();
         for (int k = 0; k <= 3; k++) verifyContext(k);
+        // Without scaled coordinates, half still needs three sites to separate its callers.
+        expect(statuses("inter-octagon-k2", 35), "UNKNOWN,SAFE", "depth");
+        expect(statuses("inter-octagon-k3", 35), "SAFE,SAFE", "depth");
         var intra = statuses("inter-off", 35);
         expect(intra, "UNKNOWN", "put", "odd", "predicate", "requireThenRead", "fromLast", "fromArray");
         check(intra.equals(statuses("inter-cap", 35)), "Exhaustion must not publish partial results");

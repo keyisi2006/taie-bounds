@@ -41,7 +41,7 @@ final class Transfer {
                 if (a == null) yield in;
                 var negative = in.restrictTo(a.getIndex(), new Range(Integer.MIN_VALUE, -1));
                 var high = in.copy();
-                high = high.assume(a.getBase(), 1, a.getIndex(), 0) ? high.close() : null;
+                high = high.assume(a.getBase(), a.getIndex(), 0) ? high.close() : null;
                 yield negative == null ? high : negative.join(high);
             }
             case "java.lang.ArrayStoreException" -> {
@@ -139,13 +139,7 @@ final class Transfer {
                 yield in.assign(x, new Range(Math.min(Math.min(v, w), Math.min(t, u)),
                         Math.max(Math.max(v, w), Math.max(t, u))));
             }
-            case DIV -> {
-                if (!r.singleton()) yield in.forget(x);
-                if (q == 0) yield null;
-                if (q == 1 || q == -1) yield affine(in, x, a, q, 0);
-                long v = p / q, w = l.high() / q;
-                yield in.assign(x, new Range(Math.min(v, w), Math.max(v, w)));
-            }
+            case DIV -> r.singleton() ? in.divide(x, a, (int) q) : in.forget(x);
             case REM -> {
                 if (!r.singleton()) yield in.forget(x);
                 if (q == 0) yield null;
@@ -174,27 +168,15 @@ final class Transfer {
             else return out;
         }
         Octagon next = out.copy();
-        Division div = dims.divisions.get(branch);
         boolean possible = switch (op) {
-            case LE -> le(next, a, b, 0, div);
-            case LT -> le(next, a, b, -1, div);
-            case GE -> le(next, b, a, 0, div);
-            case GT -> le(next, b, a, -1, div);
-            case EQ -> le(next, a, b, 0, div) && le(next, b, a, 0, div);
+            case LE -> next.assume(a, b, 0);
+            case LT -> next.assume(a, b, -1);
+            case GE -> next.assume(b, a, 0);
+            case GT -> next.assume(b, a, -1);
+            case EQ -> next.assume(a, b, 0) && next.assume(b, a, 0);
             case NE -> throw new AssertionError();
         };
         return possible ? next.close() : null;
-    }
-
-    private boolean le(Octagon d, Var x, Var y, int offset, Division div) {
-        if (!d.assume(x, 1, y, offset)) return false;
-        if (div == null || div.result() != y || d.space.node(x, div.divisor()) < 0) return true;
-        // x - offset <= trunc(t/k). If x - offset is positive, the true branch
-        // implies t >= 0. Otherwise a negative numerator can truncate to zero.
-        if (d.range(div.dividend()).low() >= 0 || d.range(x).low() - offset >= 1) {
-            return d.assume(x, div.divisor(), div.dividend(), (long) div.divisor() * offset);
-        }
-        return true;
     }
 
     private static ConditionExp.Op negate(ConditionExp.Op op) {

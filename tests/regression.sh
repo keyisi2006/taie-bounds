@@ -19,6 +19,9 @@ report() {
         -a "bounds=$options;smt:false" --output "build/reports/$name.tsv" > "build/reports/$name.log"
     grep '^bounds ' "build/reports/$name.log"
 }
+report division DivisionCases 'mode:full'
+java -ea -cp "build/examples:build/checks:$jar" DivisionRegression build/reports
+
 report loops-full LoopCases 'mode:full'
 report loops-octagon LoopCases 'mode:octagon'
 report loops-intra LoopCases 'inter:false'
@@ -44,6 +47,8 @@ cases=$2
 for k in 0 1 2 3; do
     report "inter-k$k" "$cases" "k:$k"
 done
+report inter-octagon-k2 "$cases" 'mode:octagon;k:2'
+report inter-octagon-k3 "$cases" 'mode:octagon;k:3'
 report inter-off "$cases" 'inter:false'
 report inter-cap "$cases" 'max-contexts:1'
 report inter-closed "$cases" 'closed-world:true'

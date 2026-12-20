@@ -17,7 +17,7 @@ final class Dimensions {
     enum Mode { INTERVAL, OCTAGON, SCALES, NO_STRIDE, FULL }
 
     record Dim(Var var, int factor) {}
-    record Division(Var dividend, int divisor, Var result) {}
+    record Quotient(Var result, Var dividend, int divisor) {}
 
     // Leave room in long for signed bounds and path sums.
     static final int MAX_FACTOR = 4096;
@@ -25,7 +25,8 @@ final class Dimensions {
     final List<Dim> dims = new ArrayList<>();
     final Map<Var, Var> snapshots = new LinkedHashMap<>();
     final HeapPlan heap;
-    final Map<If, Division> divisions = new HashMap<>();
+    // Scale hints only. A quotient's actual relation is established by DIV.
+    final Map<Var, List<Quotient>> quotients = new HashMap<>();
     final Set<CFGEdge<Stmt>> backEdges = new HashSet<>();
     private final Map<Dim, Integer> indices = new HashMap<>();
 
@@ -49,8 +50,6 @@ final class Dimensions {
         var cfg = heap.owner.cfg;
         IR ir = cfg.getIR();
         Set<Dim> extra = new LinkedHashSet<>();
-        Set<Stmt> handlers = new HashSet<>();
-        ir.getExceptionEntries().forEach(e -> handlers.add(e.handler()));
         boolean backwardJump = false;
         for (Stmt s : ir) {
             // SwitchStmt.getTargets() omits its default edge. Use the same
@@ -59,27 +58,27 @@ final class Dimensions {
                 for (Stmt t : cfg.getSuccsOf(s))
                     if (t != cfg.getExit() && t.getIndex() <= s.getIndex()) backwardJump = true;
             }
-            if (s instanceof Binary b && b.getRValue() instanceof ArithmeticExp a
-                    && a.getOperator() == ArithmeticExp.Op.MUL) {
+            if (!(s instanceof Binary b) || !(b.getRValue() instanceof ArithmeticExp a)) continue;
+            if (a.getOperator() == ArithmeticExp.Op.MUL) {
                 addProduct(extra, a.getOperand1(), a.getOperand2());
                 addProduct(extra, a.getOperand2(), a.getOperand1());
-            }
-            if (s instanceof If branch && !handlers.contains(s)) {
-                // Only fold a division on the sole incoming edge. Both operands must still
-                // denote their old values. Other shapes retain ordinary interval division.
-                Set<Stmt> preds = cfg.getPredsOf(s);
-                if (preds.size() != 1 || !(preds.iterator().next() instanceof Binary b)
-                        || !(b.getRValue() instanceof ArithmeticExp a)
-                        || a.getOperator() != ArithmeticExp.Op.DIV
-                        || b.getLValue() == a.getOperand1()) continue;
+            } else if (a.getOperator() == ArithmeticExp.Op.DIV && integer(b.getLValue())
+                    && mode != Mode.INTERVAL && mode != Mode.OCTAGON) {
                 Integer k = constant(a.getOperand2());
-                if (k == null || k <= 0 || !integer(b.getLValue())) continue;
-                Var left = branch.getCondition().getOperand1(), right = branch.getCondition().getOperand2();
-                if (left == b.getLValue() || right == b.getLValue()) {
-                    divisions.put(branch, new Division(a.getOperand1(), k, b.getLValue()));
-                    extra.add(new Dim(left == b.getLValue() ? right : left, k));
-                }
+                if (k == null || Math.abs((long) k) > MAX_FACTOR || Math.abs(k) <= 1) continue;
+                Var q = b.getLValue();
+                quotients.computeIfAbsent(q, ignored -> new ArrayList<>())
+                        .add(new Quotient(q, a.getOperand1(), k));
+                extra.add(new Dim(q, Math.abs(k)));
             }
+        }
+        // Comparing i with a quotient by k can require k*i, including
+        // when i itself has no multiplication or identifiable stride.
+        if (!quotients.isEmpty()) for (Stmt s : ir) {
+            if (!(s instanceof If branch)) continue;
+            Var a = branch.getCondition().getOperand1(), b = branch.getCondition().getOperand2();
+            for (var q : quotients.getOrDefault(a, List.of())) extra.add(new Dim(b, Math.abs(q.divisor())));
+            for (var q : quotients.getOrDefault(b, List.of())) extra.add(new Dim(a, Math.abs(q.divisor())));
         }
         if (backwardJump) findLoops(cfg, extra);
         for (Var v : heap.locals) add(new Dim(v, 1));

@@ -28,11 +28,12 @@ final class Liveness {
         var order = new ArrayList<Stmt>();
         for (Stmt s : cfg) {
             BitSet uses = (BitSet) pinned.clone();
-            for (var use : s.getUses()) if (use instanceof Var v) include(uses, plan, v);
+            for (var use : s.getUses()) if (use instanceof Var v) {
+                include(uses, plan, v);
+                // Later uses of a quotient can determine the remainder's sign.
+                for (var q : plan.quotients.getOrDefault(v, List.of())) include(uses, plan, q.dividend());
+            }
             for (Var v : paths.uses.getOrDefault(s, Set.of())) include(uses, plan, v);
-            // Transfer.le also reads the numerator at the following comparison.
-            var div = plan.divisions.get(s);
-            if (div != null) include(uses, plan, div.dividend());
             live.put(s, uses);
             order.add(s);
         }

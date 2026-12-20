@@ -6,8 +6,10 @@ import pascal.taie.language.type.ArrayType;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
 
 import static bounds.Dimensions.*;
 
@@ -22,6 +24,9 @@ final class Octagon {
     private final long[] d;
     // Some normal path may have changed fields not named in this method.
     private boolean opaqueWrites;
+    // Must facts for Java's conditional remainder bounds. Only local integer
+    // operands are tracked. Share the set until an assignment or join changes it.
+    private Set<Quotient> quotients = Set.of();
 
     record Range(long low, long high) {
         static final Range INT = new Range(Integer.MIN_VALUE, Integer.MAX_VALUE);
@@ -51,7 +56,11 @@ final class Octagon {
 
     static Octagon top(Layout space) { return empty(space, 2 * space.size()).close(); }
 
-    Octagon copy() { return new Octagon(space, n, d.clone(), opaqueWrites); }
+    Octagon copy() {
+        Octagon out = new Octagon(space, n, d.clone(), opaqueWrites);
+        out.quotients = quotients;
+        return out;
+    }
 
     /** Move a closed fact between layouts in the same context. The retained
      * principal submatrix already includes paths through departing coordinates.
@@ -82,7 +91,11 @@ final class Octagon {
             if (i != j) matrix[i * m + j] = rows[i] >= 0 && rows[j] >= 0
                     ? bound(rows[i], rows[j]) : upper[i] + upper[j ^ 1];
         }
-        return new Octagon(target, m, matrix, opaqueWrites);
+        Octagon out = new Octagon(target, m, matrix, opaqueWrites);
+        out.quotients = quotients;
+        if (!quotients.isEmpty()) out.dropQuotients(q -> target.node(q.result()) < 0
+                || target.node(q.dividend()) < 0);
+        return out;
     }
 
     private void checkLayout(Octagon other) {
@@ -90,7 +103,8 @@ final class Octagon {
     }
 
     boolean same(Octagon other) {
-        return other != null && space == other.space && opaqueWrites == other.opaqueWrites && Arrays.equals(d, other.d);
+        return other != null && space == other.space && opaqueWrites == other.opaqueWrites && quotients.equals(other.quotients)
+                && Arrays.equals(d, other.d);
     }
 
     long bound(int i, int j) { return d[i * n + j]; }
@@ -176,6 +190,16 @@ final class Octagon {
 
     private boolean reduce() {
         boolean changed = false;
+        for (var q : quotients) {
+            int i = space.node(q.result(), Math.abs(q.divisor()));
+            int j = space.node(q.dividend());
+            if (i < 0 || j < 0) continue;
+            if (q.divisor() < 0) i ^= 1;
+            // A strictly positive product implies a positive dividend.
+            // A zero quotient is compatible with either sign of dividend.
+            if (bound(i ^ 1, i) < 0 || bound(j ^ 1, j) <= 0) changed |= constrain(i, j, 0);
+            if (bound(i, i ^ 1) < 0 || bound(j, j ^ 1) <= 0) changed |= constrain(j, i, 0);
+        }
         for (List<Cell> group : space.groups) {
             long best = INF;
             for (Cell c : group) best = Math.min(best, Math.floorDiv(bound(c.row(), c.col()), c.factor()));
@@ -184,13 +208,21 @@ final class Octagon {
         return changed;
     }
 
-    /** Add k*x - y <= c. Constant and omitted coordinates use their interval bounds. */
-    boolean assume(Var x, int k, Var y, long c) {
-        int i = space.node(x, k), j = space.node(y);
-        Range a = range(x).times(k), b = range(y);
+    /** Add x - y <= c. Constant and omitted coordinates use their interval bounds. */
+    boolean assume(Var x, Var y, long c) {
+        int i = space.node(x), j = space.node(y);
+        Range a = range(x), b = range(y);
         if (a.low - b.high > c) return false;
-        if (i >= 0 && j >= 0) constrain(i, j, c);
-        else if (i >= 0) constrain(i, i ^ 1, 2 * (b.high + c));
+        if (i >= 0 && j >= 0) {
+            constrain(i, j, c);
+            // Encode the guard on the quotient's natural scale as well.
+            // This does not depend on the sign or identity of the dividend.
+            for (var q : quotients) if (q.result() == x || q.result() == y) {
+                int f = Math.abs(q.divisor());
+                int u = space.node(x, f), v = space.node(y, f);
+                if (u >= 0 && v >= 0) constrain(u, v, f * c);
+            }
+        } else if (i >= 0) constrain(i, i ^ 1, 2 * (b.high + c));
         else if (j >= 0) constrain(j ^ 1, j, 2 * (c - a.low));
         return true;
     }
@@ -204,7 +236,7 @@ final class Octagon {
         Octagon out = copy();
         int i = space.node(index);
         if (i >= 0) out.constrain(i ^ 1, i, 0);
-        return out.assume(index, 1, array, -1) ? out.close() : null;
+        return out.assume(index, array, -1) ? out.close() : null;
     }
 
     Octagon restrictTo(Var x, Range r) {
@@ -242,6 +274,45 @@ final class Octagon {
         return out == null ? this : out.close();
     }
 
+    private void dropQuotients(Predicate<Quotient> killed) {
+        if (quotients.stream().noneMatch(killed)) return;
+        quotients = new HashSet<>(quotients);
+        quotients.removeIf(killed);
+    }
+
+    private void kill(Var x) {
+        if (!quotients.isEmpty()) dropQuotients(q -> q.result() == x || q.dividend() == x);
+    }
+
+    /** x = a / k. Java truncates toward zero, so k*x - a = -(a % k). */
+    Octagon divide(Var x, Var a, int k) {
+        if (k == 0) return null;
+        Range dividend = range(a);
+        if (k == 1 || k == -1) {
+            if (k == -1 && dividend.singleton() && dividend.low == Integer.MIN_VALUE)
+                return assign(x, dividend);
+            return assign(x, dividend.times(k), a, k, 0);
+        }
+        long lo = dividend.low / k, hi = dividend.high / k;
+        Range value = new Range(Math.min(lo, hi), Math.max(lo, hi));
+        long factor = Math.abs((long) k);
+        int i = factor <= MAX_FACTOR ? space.node(x, (int) factor) : -1;
+        int j = space.node(a);
+        if (i < 0 || j < 0) return assign(x, value);
+
+        Octagon out = copy();
+        out.reset(x, value);
+        long limit = factor - 1;
+        Range delta = new Range(dividend.high > 0 ? -limit : 0, dividend.low < 0 ? limit : 0);
+        // relate reads the old row even for an in-place division.
+        relate(out, k < 0 ? i ^ 1 : i, j, delta);
+        if (x != a) {
+            out.quotients = new HashSet<>(out.quotients);
+            out.quotients.add(new Quotient(x, a, k));
+        }
+        return out.close();
+    }
+
     Octagon forget(Var x) { return assign(x, type(x)); }
 
     Octagon assign(Var x, Range r) { return assign(x, r, null, 0, 0); }
@@ -253,6 +324,7 @@ final class Octagon {
         Octagon out = copy();
         if (x == y && k == 1) {
             if (c == 0) return this;
+            out.kill(x);
             // Translate every signed copy simultaneously, including the scaled coordinates.
             long[] off = new long[n];
             for (int i = 0; i < n; i++) if (space.dim(i).var() == x) off[i] = space.coefficient(i) * c;
@@ -275,6 +347,7 @@ final class Octagon {
 
     // Private copy only. Kill both signs of every scale before installing any bounds.
     private void reset(Var x, Range r) {
+        kill(x);
         for (int i = 0; i < n; i++) if (space.dim(i).var() == x) {
             for (int j = 0; j < n; j++) if (i != j) d[i * n + j] = d[j * n + i] = INF;
         }
@@ -376,6 +449,8 @@ final class Octagon {
             for (int i = 0; i < n; i++) for (int j = 0; j < n; j++)
                 out.d[i * n + j] = joint.bound(post[i], post[j]);
         }
+        if (!out.quotients.isEmpty()) out.dropQuotients(q ->
+                writes.contains(q.result()) || writes.contains(q.dividend()));
         out.opaqueWrites = opaqueWrites || unknownEffects;
         return out.close();
     }
@@ -404,6 +479,10 @@ final class Octagon {
         checkLayout(rhs);
         Octagon result = !opaqueWrites && rhs.opaqueWrites ? copy() : null;
         if (result != null) result.opaqueWrites = true;
+        if (!quotients.isEmpty() && !rhs.quotients.containsAll(quotients)) {
+            if (result == null) result = copy();
+            result.dropQuotients(q -> !rhs.quotients.contains(q));
+        }
         for (int i = 0; i < d.length; i++) if (d[i] < rhs.d[i]) {
             if (result == null) result = copy();
             result.d[i] = rhs.d[i];
@@ -415,6 +494,7 @@ final class Octagon {
         checkLayout(next);
         Octagon raw = copy();
         raw.opaqueWrites |= next.opaqueWrites;
+        if (!quotients.isEmpty()) raw.dropQuotients(q -> !next.quotients.contains(q));
         for (int i = 0; i < d.length; i++) if (d[i] < next.d[i]) raw.d[i] = INF;
         return raw;
     }
