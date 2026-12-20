@@ -29,6 +29,29 @@ class SourceCases {
         for (; i < a.length; a[i++]++) a[i] = 0;
     }
 
+    void controls(int[] a, int i) {
+        if (i > 0) {
+            switch (a[i]) { case 1: break; }
+            do { i++; } while (a[i] > 0);
+            assert a[i] > 0;
+            a[i] = 1;
+        }
+        if (i > 0)
+            switch (a[i]) { case 1: break; }
+    }
+
+    void locks(Object[] locks, int i) {
+        while (i > 0) {
+            synchronized (locks[i]) { i--; }
+        }
+    }
+
+    void enhanced(int[][] m, int i) {
+        for (int j = 0; j < i; j++) {
+            for (int x : m[i]) i += x;
+        }
+    }
+
     int multiline(int[] a, int i) {
         return a[
                 i + 1];

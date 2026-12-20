@@ -52,6 +52,10 @@ public class SourceRegression {
                 Map.entry("compound", "ra[i] rdata[i] wa[i] rdata[i] wdata[i] ra[i] wa[i]"),
                 Map.entry("nested", "ra[i] rm[a[i]] ra[i+1] ra[i] ra[a[i]] wm[a[i]][a[i+1]]"),
                 Map.entry("loop", "wa[i] ra[i++] wa[i++]"),
+                Map.entry("controls", "ra[i] ra[i] ra[i] wa[i] ra[i]"),
+                Map.entry("locks", "rlocks[i]"),
+                // javac also reads each element of the row using a synthetic index.
+                Map.entry("enhanced", "rm[i] r-"),
                 Map.entry("multiline", "ra[i+1]"),
                 Map.entry("noise", "rdata[i] wa[i]"),
                 Map.entry("arguments", "ra[0] ra[1]"),

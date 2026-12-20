@@ -20,7 +20,7 @@ import static bounds.ReportModel.*;
 /** Java source ranges for explicit array operations. No attribution or classpath is needed. */
 final class JavaAccessMap {
     private record Site(Span span, int throughLine, int statementStart, int statementEnd,
-                        String kind, String base, String index) {
+                        String kind, String base, String index, boolean enhancedSource) {
         boolean covers(Finding f) {
             return kind.equals(f.accessKind()) && span.line() <= f.irLine() && f.irLine() <= throughLine;
         }
@@ -103,7 +103,14 @@ final class JavaAccessMap {
         Set<Site> used = new HashSet<>();
         for (var group : groups.values()) {
             var local = sites.stream().filter(s -> !used.contains(s) && s.covers(group.get(0))).toList();
-            if (pair(group, local, result)) used.addAll(local);
+            // For (int x : m[i]), javac may also load the next element on
+            // this line. Only the explicit selector has a source expression.
+            int count = group.size();
+            if (count == local.size() + 1 && !local.isEmpty() && local.get(local.size() - 1).enhancedSource()) {
+                var last = group.get(count - 1);
+                if (last.arrayVar().startsWith("%") && last.indexVar().startsWith("$")) count--;
+            }
+            if (pair(group.subList(0, count), local, result)) used.addAll(local);
         }
         return result;
     }
@@ -159,10 +166,8 @@ final class JavaAccessMap {
         // a method argument) to the line where the enclosing statement began.
         @Override public Void scan(Tree t, List<Site> out) {
             Tree previous = statement;
-            if (t instanceof ExpressionStatementTree || t instanceof ReturnTree
-                    || t instanceof VariableTree || t instanceof ThrowTree || t instanceof YieldTree
-                    || t instanceof IfTree || t instanceof WhileLoopTree || t instanceof ForLoopTree)
-                statement = t;
+            // A nested statement owns its line range, even without braces.
+            if (t instanceof StatementTree) statement = t instanceof BlockTree ? null : t;
             Void result = super.scan(t, out);
             statement = previous;
             return result;
@@ -196,14 +201,20 @@ final class JavaAccessMap {
                     last, (int) (end - lines.getStartPosition(last)));
             // A store can inherit the last RHS line even when its LHS is above it.
             int through = (int) lines.getLineNumber(positions.getEndPosition(unit, operation) - 1);
-            int from = statement == null ? first : (int) lines.getLineNumber(positions.getStartPosition(unit, statement));
-            // A condition may inherit the header line, never a line in the loop body.
-            Tree endTree = statement;
+            // A condition may inherit the header line, never a line in the body.
+            Tree startTree = statement, endTree = statement;
             if (statement instanceof IfTree t) endTree = t.getCondition();
             if (statement instanceof WhileLoopTree t) endTree = t.getCondition();
+            if (statement instanceof DoWhileLoopTree t) startTree = endTree = t.getCondition();
             if (statement instanceof ForLoopTree t) endTree = t.getCondition();
+            if (statement instanceof EnhancedForLoopTree t) endTree = t.getExpression();
+            if (statement instanceof SwitchTree t) endTree = t.getExpression();
+            if (statement instanceof SynchronizedTree t) endTree = t.getExpression();
+            int from = startTree == null ? first : (int) lines.getLineNumber(positions.getStartPosition(unit, startTree));
             int to = endTree == null ? through : (int) lines.getLineNumber(positions.getEndPosition(unit, endTree) - 1);
-            out.add(new Site(span, through, from, to, kind, identifier(a.getExpression()), identifier(a.getIndex())));
+            boolean enhancedSource = statement instanceof EnhancedForLoopTree loop && unwrap(loop.getExpression()) == a;
+            out.add(new Site(span, through, from, to, kind, identifier(a.getExpression()),
+                    identifier(a.getIndex()), enhancedSource));
         }
 
         @Override public Void visitArrayAccess(ArrayAccessTree a, List<Site> out) {
