@@ -6,7 +6,7 @@ POINTER_INPUT := PointerCases,A,Holder,IntQueue,SlotPicker,EndPicker
 FIELD_INPUT := FieldCases,IntQueue,InitChecks,OnCall,OnRead,OnNew
 INTER_INPUT := InterCases,Picker,First,Last,Base,PastEnd,PossiblyNative,NativeVersion
 
-.PHONY: build examples demo smt-demo inter-demo field-demo pointer-demo report benchmark test regression
+.PHONY: build examples demo smt-demo inter-demo field-demo pointer-demo report benchmark showcase test regression
 build:
 	@bash scripts/build.sh $(GRADLE_FLAGS)
 
@@ -45,6 +45,9 @@ report: build examples
 		--suite "FieldCases=build/report-suites/fields.tsv" \
 		--suite "PointerCases=build/report-suites/pointers.tsv" \
 		--sources examples --html build/report.html --terminal --color "$(COLOR)"
+
+showcase: build
+	bash scripts/showcase.sh
 
 benchmark: build examples
 	bash scripts/benchmark.sh "$(JAR)" "$(INTER_INPUT)" "$(FIELD_INPUT)" "$(POINTER_INPUT)"

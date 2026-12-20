@@ -70,11 +70,18 @@ make inter-demo    # 分析跨方法样例，输出终端诊断与 build/inter.h
 make field-demo    # 分析队列、别名和类初始化样例，输出终端诊断与 build/fields.html
 make pointer-demo  # 只分析已初始化的 A.push 调用示例，输出终端诊断与 build/pointer.html
 make test          # 数值域、过程间、堆、入口、维度压力测试与 Stage 3 / jbounds 回归测试
+make showcase      # 三组综合程序、九种分析配置、跨模块应用和 JVM 反例验证
 make benchmark     # 在预热后的 JVM 中重复测量两阶段与三阶段求解性能
 make build         # 构建含依赖的 Tai-e JAR 并准备 Tai-e/build/smt-native
 ```
 
 已有完整缓存时可在 make 命令后追加 `GRADLE_FLAGS="--offline --no-daemon --max-workers=4"`。为减少 Docker Desktop 的文件访问开销，容器内会把构建输入暂存到临时目录，在那里运行 Gradle，再将 JAR 与 `smt-native/` 写回 `Tai-e/build/`。设置 `BOUNDS_STAGE=0` 可直接在挂载目录构建。
+
+### 综合演示
+
+运行 `make showcase`，先打开 `build/showcase/report.html`。三组自编程序覆盖音频处理中的步长关系、日志编码中的字段和上下文，以及图像解码中的位运算与整数回绕。对同一批 79 个访问点，标准 Octagon 证明 45 个安全，完整抽象解释证明 61 个，加入 SMT 后证明 70 个。4 个预埋越界均通过 JVM 回放，5 个访问点保留 UNKNOWN。
+
+`build/showcase/session.html` 单独展示 `LoopStation.export` 如何串联三个模块。该报告限定单一入口，未覆盖的 API 单独标记。详见[实验说明、逐项对照和答辩演示顺序](showcase/README.md)。
 
 ### 选项说明
 
