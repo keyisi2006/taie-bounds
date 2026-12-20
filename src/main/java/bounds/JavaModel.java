@@ -9,6 +9,7 @@ import pascal.taie.ir.exp.InvokeInstanceExp;
 import pascal.taie.ir.exp.Var;
 import pascal.taie.ir.stmt.*;
 import pascal.taie.language.classes.JClass;
+import pascal.taie.language.classes.JField;
 import pascal.taie.language.classes.Modifier;
 import pascal.taie.language.type.ArrayType;
 import pascal.taie.language.type.IntType;
@@ -49,6 +50,13 @@ final class JavaModel {
     }
 
     Range enumResult(Invoke call) { return enums.get(call); }
+
+    // Tai-e can synthesize a declaration for a missing class. It may
+    // actually denote a field inherited from a different, known owner.
+    static JField resolvedField(FieldStmt<?, ?> op) {
+        var field = op.getFieldRef().resolveNullable();
+        return field == null || field.getDeclaringClass().isPhantom() ? null : field;
+    }
 
     static Var arrayClone(Invoke call) {
         if (!(call.getInvokeExp() instanceof InvokeInstanceExp e)

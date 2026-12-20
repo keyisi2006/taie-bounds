@@ -148,7 +148,7 @@ final class HeapPlan {
         for (Stmt s : ir) {
             if (s instanceof Invoke call && !PointerAnalysis.objectConstructor(call)) return;
             if (s instanceof New n && n.getRValue() instanceof NewInstance) return;
-            if (s instanceof FieldStmt<?, ?> f && f.getFieldRef().resolveNullable() == null) return;
+            if (s instanceof FieldStmt<?, ?> f && JavaModel.resolvedField(f) == null) return;
         }
         for (var e : owner.accesses.entrySet()) {
             if (!(e.getKey().getFieldAccess() instanceof InstanceFieldAccess inst)) continue;
@@ -391,7 +391,7 @@ final class HeapPlan {
 
     Octagon store(StoreField store, Octagon in) {
         Access access = owner.accesses.get(store);
-        if (access == null) return store.getFieldRef().resolveNullable() == null ? in.havoc() : in;
+        if (access == null) return JavaModel.resolvedField(store) == null ? in.havoc() : in;
         Var rhs = store.getRValue();
         Octagon out = paths.apply(store, in);
         boolean updatedGroup = false;

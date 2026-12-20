@@ -108,7 +108,7 @@ make build         # 构建含依赖的 Tai-e JAR 并准备 Tai-e/build/smt-nati
 | `--mode <name>` | `mode` | `full` | Stage 2 数值域配置（`interval` / `octagon` / `scales` / `no-stride` / `full`） |
 | `--no-inter` | `inter:false` | 开启 | 单独分析每个方法，忽略入口限制，把调用返回值视为未知（此时不启用 Stage 3） |
 | `--no-fields` | `fields:false` | 开启 | 关闭 `int` 字段和数组字段长度传播，仍保留调用目标解析 |
-| `--closed-world` | `closed-world:true` | 关闭 | 确认已加载全部可能实现时，开启闭世界类层次分析 |
+| `--closed-world` | `closed-world:true` | 关闭 | 仅在加载全部可能实现时使用。检测到 `invokedynamic` 会提示并退回开放世界 |
 | `--max-contexts <n>` | `max-contexts` | `4096` | 整个程序的方法实例总数上限，包含入口实例 |
 | `--smt-loops <n>` | `smt-loops` | `64` | 单次动态调用允许经过循环回边的最大次数，超限截断并保持 `UNKNOWN` |
 | `--smt-depth <n>` | `smt-depth` | `12` | 符号执行最大调用栈深度（不含隐式类初始化与构造参数准备帧） |
@@ -453,11 +453,17 @@ if (x >= 0 && x <= a.length / 2) {
 
 ## 范围与限制
 
-- **指针与数值抽象（Stage 1 & 2）**：沿已解析的对象引用字段链传播数值，数值字段只跟踪 `int` 和数组外层长度，忽略数组元素内容，从对象数组取出的引用在抽象解释中按未知处理。每个程序点的入口和语句执行布局分别最多 48 个正维度，最大辅助系数 4096；预算超限时丢弃未完成的过程间结果，回退到独立单方法分析（`intra-fallback`）。
-- **符号执行建模（Stage 3）**：支持 32 位整型（`boolean`/`byte`/`short`/`char`/`int`）、一维原始/引用数组、对象字段、静态字段、类初始化、异常抛出与捕获以及 `Math.abs`/`min`/`max`；不支持 `long`/`float`/`double` 算术运算、多维数组分配（`NewMultiArray`）、字符串、反射、`invokedynamic`、`native` 方法与多线程。遇到任何未建模操作、有界截断或外部对象输入时，仅允许用于构造反例，禁止将目标提升为 `SAFE`。
-- **类初始化顺序**：[ClassInitialization](src/main/java/bounds/ClassInitialization.java) 将外部入口的静态字段视为未知，不推断全程序类初始化顺序。Stage 3 按新鲜 JVM 的首次主动使用顺序执行 `<clinit>` 以构造可重放反例，同时标记 `class-initializer` 防止误作通用安全证明。
+分析结果只覆盖选定的入口、已加载的代码和下述模型。缺少上下文的访问标记为 `NOT_COVERED`。超出语言模型时，即使某个访问在当前模型中显示为 `SAFE` 或 `UNREACHABLE`，也不能直接推到完整的运行环境。
+
+- **动态调用与回调**　三个阶段都不解析 `invokedynamic` 的引导方法，包括 `LambdaMetafactory`。Lambda 和方法引用的实现体可能没有调用边。检测到应用 IR 含动态调用时，`--closed-world` 会对本次分析整体退回开放世界，普通字符串拼接也可能触发该保护。显式添加入口只能补充覆盖，无法恢复捕获变量和调用关系。反射、动态加载、任意 native 回调与多线程交错也超出模型。
+- **依赖与派发**　请尽量提供完整类路径。Tai-e 对缺失类生成的占位声明（phantom）无法还原继承关系。本工具对涉及的类初始化、字段读写和异常匹配保守处理，无法补全缺失代码。虚调用仍依赖 Tai-e 的 `ClassHierarchyImpl.dispatch`，不保证正确处理菱形接口默认方法、父类私有方法与接口默认方法同名、跨包的包级私有方法同名但不构成覆写等情况。
+- **指针与数值抽象（Stage 1 & 2）**　沿已解析的对象引用字段链传播数值，数值字段只跟踪 `int` 和数组外层长度，忽略数组元素内容，从对象数组取出的引用在抽象解释中按未知处理。每个程序点的入口和语句执行布局分别最多 48 个正维度，最大辅助系数 4096。预算超限时丢弃未完成的过程间结果，回退到独立单方法分析（`intra-fallback`）。
+- **符号执行建模（Stage 3）**　支持 32 位整型（`boolean`/`byte`/`short`/`char`/`int`）、一维原始类型和引用类型数组、对象字段、静态字段、类初始化、异常抛出与捕获以及 `Math.abs`/`min`/`max`。不支持 `long`/`float`/`double` 算术运算、同时分配多个维度的数组（`NewMultiArray`）、字符串和任意 `native` 方法。外部输入的引用数组可能有不同的运行时类型和任意元素，无法完整枚举。遇到任何未建模操作、有界截断或外部对象输入时，仅允许用于构造反例，禁止将目标提升为 `SAFE`。
+- **构造器入口**　形参之间可以别名，形参不能指向尚未初始化的 `this`。以非 `final` 类的构造器为入口时，实际接收者可能是覆盖了方法的子类，Stage 3 不用单一声明类型证明安全。此限制不影响在调用者中分析具体的 `new C(...)`。
+- **分配异常**　对对象和数组分配、数组 `clone()`，若当前调用栈可能捕获 `OutOfMemoryError`，Stage 3 保留正常分配路径来寻找反例，禁止仅据该路径证明安全（`smt-oom-handler`）。不预测实际可用堆大小、JVM 数组长度上限或其他资源耗尽行为。
+- **类初始化顺序**　[ClassInitialization](src/main/java/bounds/ClassInitialization.java) 将外部入口的静态字段视为未知，不推断全程序类初始化顺序。Stage 3 按新鲜 JVM 的首次主动使用顺序执行 `<clinit>` 以构造可重放反例，同时标记 `class-initializer` 防止误作通用安全证明。若类的直接或间接父接口可能有未建模的初始化副作用，Stage 3 停止该路径。前两阶段为 `E.values()` 保留分配失败和枚举初始化期间底层数组仍为空的异常边。
 - **反例重放**：`smt-verify` 默认关闭以避免自动执行未知字节码；开启后在 512 MiB 隔离子 JVM 中运行，对超过 16,000,000 元素的数组反例（如 `EdgeCases.wrap`）跳过分配并标注 `SKIPPED:large-array`。
-- **检查范围**：仅检查普通数组读写（`LoadArray`/`StoreArray`）的下标合法性，不排除空指针异常，也不检查负长度分配或 `System.arraycopy` 等库方法内部越界。
+- **检查范围**　仅检查普通数组读写（`LoadArray`/`StoreArray`）的下标合法性，不排除空指针异常，也不检查负长度分配或 `System.arraycopy` 等库方法内部越界。
 
 ## 框架与参考
 

@@ -22,6 +22,12 @@ final class CallGraph {
     final Set<JMethod> recursive = new HashSet<>();
 
     CallGraph(List<JMethod> methods, String entry, boolean closedWorld) {
+        // A lambda can supply an implementation absent from the class hierarchy.
+        if (closedWorld && methods.stream().anyMatch(m -> m.getIR().getStmts().stream()
+                .anyMatch(s -> s instanceof Invoke call && call.isDynamic()))) {
+            System.err.println("bounds: invokedynamic found, using open-world dispatch");
+            closedWorld = false;
+        }
         var graph = new SimpleGraph<JMethod>();
         Set<JMethod> app = new HashSet<>(methods);
         for (JMethod caller : methods) {

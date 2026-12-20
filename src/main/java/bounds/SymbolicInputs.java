@@ -41,6 +41,8 @@ final class SymbolicInputs {
         if (!method.isStatic()) {
             if (method.isConstructor()) {
                 if (method.getDeclaringClass().isAbstract()) throw new Unsupported("abstract-entry");
+                // A subclass may run this constructor with overridden methods.
+                if (!method.getDeclaringClass().isFinal()) incomplete.accept("object-input");
                 bind(initial, ir.getThis(), new Ref(method.getDeclaringClass().getType()));
             } else {
                 variants = parameter(variants, ir.getThis(), true);
@@ -115,7 +117,10 @@ final class SymbolicInputs {
             if (receiver) continue;
             // One branch per compatible equivalence class of earlier references.
             Set<Ref> seen = new HashSet<>();
-            for (Value value : state.inputs) {
+            // The freshly allocated receiver cannot be a constructor argument.
+            int first = state.top().method().isConstructor() ? 1 : 0;
+            for (int i = first; i < state.inputs.size(); i++) {
+                Value value = state.inputs.get(i);
                 if (value instanceof Ref ref && ref != Ref.NULL && seen.add(ref)
                         && World.get().getTypeSystem().isSubtype(type, ref.type)) {
                     if (full(result)) break;

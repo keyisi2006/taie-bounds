@@ -173,7 +173,7 @@ final class PointerAnalysis {
             boolean safeCast = s instanceof Cast cast
                     && (input.read(cast.getRValue().getValue()).onlyNull() || model.safeCloneCast(cast));
             if (owner.exceptions.needed() && !safeCast) {
-                for (Kind kind : ExceptionFlow.implicit(s, owner.barriers.contains(s)))
+                for (Kind kind : ExceptionFlow.implicit(s, owner.barriers.contains(s), model))
                     raise(node, input, kind, Refs.NON_NULL, true);
             }
             State output = transfer(node, input);
@@ -283,7 +283,7 @@ final class PointerAnalysis {
             return out;
         }
         if (stmt instanceof FieldStmt<?, ?> op) {
-            var field = op.getFieldRef().resolveNullable();
+            var field = JavaModel.resolvedField(op);
             if (field == null) {
                 var out = in.copy();
                 if (op instanceof StoreField) out.invalidateHeap();

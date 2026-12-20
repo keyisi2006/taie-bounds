@@ -102,10 +102,12 @@ final class SymbolicExecutor {
                 var length = readInt(frame, array.getLength());
                 if (!normal(state, v.ints.greaterOrEquals(length, v.bv(0), true), "NegativeArraySizeException"))
                     return;
+                checkAllocation(state);
                 var zeros = v.arrays.makeArray(Bitvectors.BV, Bitvectors.BV, v.bv(0));
                 frame.env.put(alloc.getLValue(), state.allocate(array.getType(), new ArrayObject(length, zeros, null)));
             } else if (alloc.getRValue() instanceof NewInstance object) {
                 if (initialize(state, object.getType().getJClass())) return;
+                checkAllocation(state);
                 frame.env.put(alloc.getLValue(), new Ref(object.getType()));
             } else throw new Unsupported("multi-array");
         } else if (Dimensions.access(stmt) != null) {
@@ -190,7 +192,7 @@ final class SymbolicExecutor {
     }
 
     private boolean field(SymbolicState state, FieldStmt<?, ?> op) {
-        var field = op.getFieldRef().resolveNullable();
+        var field = JavaModel.resolvedField(op);
         if (field == null || !field.getDeclaringClass().isApplication()) throw new Unsupported("field");
         Ref base = null;
         if (op.isStatic()) {
@@ -224,7 +226,7 @@ final class SymbolicExecutor {
     /** On an active use, run the initializer first, then retry the same pc.
      * Mark it before executing its body to handle accesses to its own fields. */
     private boolean initialize(SymbolicState state, JClass cls) {
-        if (cls == null) throw new Unsupported("missing-class");
+        if (cls == null || cls.isPhantom()) throw new Unsupported("missing-class");
         if (state.initialized.contains(cls) || cls.getName().equals("java.lang.Object")) return false;
         if (!cls.isApplication()) {
             if (simpleException(cls.getName())) return false;
@@ -232,9 +234,8 @@ final class SymbolicExecutor {
         }
         if (!cls.isInterface() && cls.getSuperClass() != null && initialize(state, cls.getSuperClass()))
             return true;
-        for (JClass iface : cls.getInterfaces()) {
-            if (iface.getClinit() != null) throw new Unsupported("interface-initializer");
-        }
+        if (!cls.isInterface() && !cls.getInterfaces().isEmpty())
+            checkInterfaces(cls, new HashSet<>());
         state.initialized.add(cls);
         JMethod init = cls.getClinit();
         if (init == null) return false;
@@ -246,6 +247,34 @@ final class SymbolicExecutor {
         return true;
     }
 
+    // A class can initialize indirect superinterfaces declaring default
+    // methods. Conservatively stop if any ancestor may have side effects.
+    private static void checkInterfaces(JClass cls, Set<JClass> seen) {
+        for (JClass iface : cls.getInterfaces()) {
+            if (!seen.add(iface)) continue;
+            if (iface.isPhantom() || !iface.isApplication() || iface.getClinit() != null)
+                throw new Unsupported("interface-initializer");
+            checkInterfaces(iface, seen);
+        }
+    }
+
+    // We cannot predict resource exhaustion. Keep the successful path for
+    // witnesses, but do not prove safety when allocation failure can be caught.
+    private void checkAllocation(SymbolicState state) {
+        Stmt site = state.top().pc;
+        for (int i = state.stack.size() - 1; i >= 0 && site != null; i--) {
+            Frame frame = state.stack.get(i);
+            for (var entry : frame.body.cfg().getIR().getExceptionEntries()) {
+                if (entry.start().getIndex() <= site.getIndex() && site.getIndex() < entry.end().getIndex()
+                        && ExceptionFlow.Kind.known("OutOfMemoryError").possible(entry.catchType())) {
+                    cut("oom-handler");
+                    return;
+                }
+            }
+            site = frame.callSite;
+        }
+    }
+
     private void invoke(SymbolicState state, Invoke call) throws SolverException, InterruptedException {
         if (call.isDynamic()) throw new Unsupported("dynamic-call");
         Frame caller = state.top();
@@ -255,6 +284,7 @@ final class SymbolicExecutor {
             if (!nonNull(state, receiver)) return;
         }
         if (JavaModel.arrayClone(call) != null) {
+            checkAllocation(state);
             // ArrayObject is immutable. A new identity shares the snapshot
             // until a store replaces one heap entry. Elements stay aliased.
             if (call.getResult() != null) {
@@ -365,7 +395,11 @@ final class SymbolicExecutor {
     }
 
     private static boolean subtype(Type type, Ref ref) {
-        return ref != Ref.NULL && World.get().getTypeSystem().isSubtype(type, ref.type);
+        if (ref == Ref.NULL) return false;
+        if (type instanceof ClassType parent && ExceptionFlow.incompleteHierarchy(parent)
+                || ref.type instanceof ClassType child && ExceptionFlow.incompleteHierarchy(child))
+            throw new Unsupported("missing-class");
+        return World.get().getTypeSystem().isSubtype(type, ref.type);
     }
 
     private Value evaluate(SymbolicState state, Exp exp) throws SolverException, InterruptedException {

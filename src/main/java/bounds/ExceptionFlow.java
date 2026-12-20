@@ -13,6 +13,12 @@ import java.util.*;
  * normal CFG edges. Both solvers use the routes discovered by stage 1.
  */
 final class ExceptionFlow {
+    static boolean incompleteHierarchy(ClassType type) {
+        for (var c = type.getJClass(); c != null; c = c.getSuperClass())
+            if (c.isPhantom()) return true;
+        return type.getJClass() == null;
+    }
+
     // A concrete class, or an upper bound when the dynamic type is unknown.
     record Kind(ClassType type, boolean exact) {
         static Kind known(String name) {
@@ -20,10 +26,15 @@ final class ExceptionFlow {
         }
 
         boolean possible(ClassType handler) {
-            return covers(handler) || !exact && subtype(type, handler);
+            return incompleteHierarchy(type) || incompleteHierarchy(handler)
+                    || covers(handler) || !exact && subtype(type, handler);
         }
 
-        boolean covers(ClassType handler) { return subtype(handler, type); }
+        // An uncertain match must not hide a later catch or an escaping edge.
+        boolean covers(ClassType handler) {
+            if (handler.equals(type) || handler.getName().equals("java.lang.Throwable")) return true;
+            return !incompleteHierarchy(type) && !incompleteHierarchy(handler) && subtype(handler, type);
+        }
 
         private static boolean subtype(ClassType parent, ClassType child) {
             return World.get().getTypeSystem().isSubtype(parent, child);
@@ -101,7 +112,7 @@ final class ExceptionFlow {
 
     // Implicit failures occur before a definition commits. Calls which throw
     // after entering a callee are handled via that callee's exceptional exit.
-    static List<Kind> implicit(Stmt s, boolean barrier) {
+    static List<Kind> implicit(Stmt s, boolean barrier, JavaModel model) {
         List<Kind> kinds = new ArrayList<>();
         if (barrier) kinds.add(new Kind(World.get().getTypeSystem().getClassType("java.lang.Error"), false));
         var array = Dimensions.access(s);
@@ -109,7 +120,7 @@ final class ExceptionFlow {
             kinds.add(Kind.known("ArrayIndexOutOfBoundsException"));
             if (s instanceof StoreArray && array.getType() instanceof ReferenceType)
                 kinds.add(Kind.known("ArrayStoreException"));
-        } else if (s instanceof FieldStmt<?, ?> f && f.getFieldRef().resolveNullable() == null) {
+        } else if (s instanceof FieldStmt<?, ?> f && JavaModel.resolvedField(f) == null) {
             kinds.add(any());
         } else if (s instanceof Monitor monitor) {
             if (monitor.isExit()) kinds.add(Kind.known("IllegalMonitorStateException"));
@@ -123,8 +134,12 @@ final class ExceptionFlow {
         } else if (s instanceof Cast c && c.getRValue().getCastType() instanceof ReferenceType) {
             kinds.add(Kind.known("ClassCastException"));
         }
-        if (s instanceof Invoke call && JavaModel.arrayClone(call) != null)
-            kinds.add(Kind.known("OutOfMemoryError"));
+        if (s instanceof Invoke call) {
+            // A constant's constructor may call values() before $VALUES is set.
+            boolean values = call.isStatic() && model.enumResult(call) != null;
+            if (values) kinds.add(Kind.known("NullPointerException"));
+            if (values || JavaModel.arrayClone(call) != null) kinds.add(Kind.known("OutOfMemoryError"));
+        }
         return kinds;
     }
 }

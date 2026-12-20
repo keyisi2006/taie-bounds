@@ -51,11 +51,11 @@ final class ClassInitialization {
             return a.getType().getJClass();
         if (s instanceof Invoke call && call.isStatic()) {
             var method = call.getMethodRef().resolveNullable();
-            if (method != null) return method.getDeclaringClass();
+            if (method != null && !method.getDeclaringClass().isPhantom()) return method.getDeclaringClass();
             result.add(s);
         }
         if (s instanceof FieldStmt<?, ?> access && access.isStatic()) {
-            var field = access.getFieldRef().resolveNullable();
+            var field = JavaModel.resolvedField(access);
             if (field != null) return field.getDeclaringClass();
             result.add(s);
         }
@@ -64,7 +64,7 @@ final class ClassInitialization {
 
     private static boolean hasInitializer(JClass c, Set<JClass> seen) {
         if (c == null || !seen.add(c)) return false;
-        if (c.getClinit() != null || hasInitializer(c.getSuperClass(), seen)) return true;
+        if (c.isPhantom() || c.getClinit() != null || hasInitializer(c.getSuperClass(), seen)) return true;
         return c.getInterfaces().stream().anyMatch(i -> hasInitializer(i, seen));
     }
 }

@@ -235,3 +235,5 @@ grep -q '\[UNSAFE\] #1 Helper.badWrite' build/reports/cli-sample.txt
 grep -q '\[VERIFIED\]' build/reports/cli-sample.txt
 grep -q 'SAFE (1)' build/reports/cli-sample.txt
 test -s build/reports/cli-sample.html
+
+bash tests/boundaries.sh "$jar"
