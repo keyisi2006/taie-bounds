@@ -31,13 +31,13 @@ Make 会重建 JAR，再由[演示脚本](../scripts/showcase.sh)编译样例、
 |---|---:|---:|---:|---:|---:|---:|
 | interval | 0 | 3 | 5 | 8 | 0 | 71 |
 | octagon | 8 | 23 | 14 | 45 | 0 | 34 |
-| no-stride | 22 | 23 | 14 | 59 | 0 | 20 |
-| intra（逐方法） | 22 | 17 | 14 | 53 | 0 | 26 |
-| no-fields | 24 | 18 | 14 | 56 | 0 | 23 |
-| K=0 | 24 | 22 | 14 | 60 | 0 | 19 |
-| K=1 | 24 | 23 | 14 | 61 | 0 | 18 |
-| full，K=3 | 24 | 23 | 14 | 61 | 0 | 18 |
-| full + SMT，K=3 | 24 | 23 | 23 | 70 | 4 | 5 |
+| no-stride | 24 | 23 | 14 | 61 | 0 | 18 |
+| intra（逐方法） | 24 | 17 | 14 | 55 | 0 | 24 |
+| no-fields | 26 | 18 | 14 | 58 | 0 | 21 |
+| K=0 | 26 | 22 | 14 | 62 | 0 | 17 |
+| K=1 | 26 | 23 | 14 | 63 | 0 | 16 |
+| full，K=3 | 26 | 23 | 14 | 63 | 0 | 16 |
+| full + SMT，K=3 | 26 | 23 | 23 | 72 | 4 | 3 |
 
 前八组关闭 SMT，每次只相对 full 改变表中所列选项。最后一组对剩余目标启用 SMT，限制为 3000 个状态步、每次调用 48 次回边，使用默认超时并开启 JVM 重放。全部库配置的 NOT_COVERED 和 UNREACHABLE 都是 0。求解器耗时和截断原因可能随环境变化。
 
@@ -46,7 +46,7 @@ Make 会重建 JAR，再由[演示脚本](../scripts/showcase.sh)编译样例、
 1. **循环步长与倍数关系**。打开 [StereoMixer.split](src/StereoMixer.java#L49)。循环中 `i` 每步前进 1，`p` 前进 2。由 `p = 2i`、`i < frames` 和 `frames <= pcm.length / 2`，可推出 `p + 1 < pcm.length`。在 no-stride 模式下两次读取均为 UNKNOWN，full 下上界分别为 −2、−1。对比 `preview` 中同时变化的三个计数器，以及 `render` 调到 `writeFrame` 后的两次写入。
 2. **上下文敏感和动态派发**。[EventJournal.readRecords](src/EventJournal.java#L121) 通过同一个接口选取记录起点。紧凑版从下标 1 起，带校验和的版本从 2 起。K=0 时合并调用者，读取上界为 0。K=1 已能将两种布局与各自的长度检查配对。观察 `mask`、`sameTrailer`，还可比较关闭字段分析前后，副本的长度和返回的末尾下标能否与原对象关联。
 3. **同一条写入的三种结论**。在 `report.html` 中展开 [Page.seal](src/EventJournal.java#L30) 的 `words[next]`。固定长度的 `command` 为 SAFE，`legacyEncode` 的反例为 UNSAFE，含异常回滚的 `encode` 仍为 UNKNOWN。聚合报告中一个可复现的越界就足以将该点标为 UNSAFE。
-4. **嵌套循环的加宽位置**。对比 [TileCodec.pack](src/TileCodec.java#L22) 和 [unpack](src/TileCodec.java#L38)。内层回边带来列号 x 的增长，下一行的行号 y 来自普通入口。只在回边上加宽后，进入内层循环的行号仍满足 `0 <= y <= 3`。第 28、32、42、44 行的四个访问点在标准 Octagon 下就能证明安全，交给 SMT 的访问点从 22 个降到 18 个。
+4. **嵌套循环的加宽位置**。对比 [TileCodec.pack](src/TileCodec.java#L22) 和 [unpack](src/TileCodec.java#L38)。内层回边带来列号 x 的增长，下一行的行号 y 来自普通入口。只在回边上加宽后，进入内层循环的行号仍满足 `0 <= y <= 3`。第 28、32、42、44 行的四个访问点在标准 Octagon 下就能证明安全。
 5. **SMT 与真实反例**。[TileCodec](src/TileCodec.java) 处理每行打包在一个 int 中的 8 个像素。对 `sample` 中的 `palette[extract(bits, x)]`，掩码 `& 15` 保证下标落在 0 到 15。SMT 在整个图像程序中额外证明 9 处安全，同时发现有符号右移和偏移回绕两类错误。可从 `smt.witnesses.tsv` 查看本次实际生成的输入。
 
 | 预埋缺陷 | 可手算的触发输入 | 实际越界 |
@@ -56,7 +56,9 @@ Make 会重建 JAR，再由[演示脚本](../scripts/showcase.sh)编译样例、
 | TileCodec.legacyRight | 第一行为 0x80000000，取第 0 行 | 有符号右移 28 位得到 −8，调色板长 16 |
 | TileCodec.legacyLast | 长度 2，offset 为 2147483645 | 加 3 后回绕到 −2147483648 |
 
-剩余 5 个 UNKNOWN 分布在两处。`StereoMixer.peaks` 用新数组长度间接限制循环，丢失了与原数组长度之间的除法关系，两次读取仍无法证明。直接在循环条件比较的 `scanPeaks` 可证明。日志批处理中的 `append`、`rollback`、`seal` 各剩一个访问点，复杂循环和异常路径超出了本次符号执行预算。功能测试通过不能替代全输入上的证明。
+[StereoMixer.peaks](src/StereoMixer.java#L92-L100) 和 `scanPeaks` 的两次采样读取都可以在关闭 SMT 时证明安全。`peaks` 先用 `pcm.length / 2` 分配数组，再用 `i < peaks.length` 控制循环。由 `2 * peaks.length <= pcm.length` 可推出两个下标与 `pcm.length` 的差分别至多为 −2 和 −1。
+
+剩余 3 个 UNKNOWN 分别位于日志批处理中的 `append`、`rollback` 和 `seal`。三处都达到了本次符号执行的步数上限。
 
 ## 单独验证跨模块流程
 

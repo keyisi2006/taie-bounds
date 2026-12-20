@@ -90,7 +90,7 @@ public class ShowcaseCheck {
         comparison.add("method\tline\tstmt\taccess\t" + String.join("\t", CONFIGS));
         reports.forEach((name, results) -> check(results.keySet().equals(full.keySet()), "Different sites " + name));
         for (Site s : full.keySet()) {
-            if (Set.of("preview", "split", "writeFrame", "readRecords", "mask", "sameTrailer",
+            if (Set.of("preview", "split", "peaks", "writeFrame", "readRecords", "mask", "sameTrailer",
                     "pack", "unpack").contains(s.method()))
                 check(full.get(s).equals("SAFE"), "Lost abstract proof " + s);
             if (s.method().equals("sample") || s.method().equals("brushPreview"))
@@ -99,6 +99,10 @@ public class ShowcaseCheck {
             reports.values().forEach(r -> line.add(r.get(s)));
             comparison.add(line.toString());
         }
+        var peaks = rows(dir, "full").stream()
+                .filter(r -> Site.parse(r).method().equals("peaks") && r[3].equals("read"))
+                .map(r -> r[7] + "," + r[8]).sorted().toList();
+        check(peaks.equals(List.of("0,-2", "1,-1")), "Lost pcm bounds in peaks " + peaks);
         verifyWitnesses(dir, full, smt);
         Files.write(dir.resolve("comparison.tsv"), comparison);
         Files.write(dir.resolve("summary.tsv"), totals);
